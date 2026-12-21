@@ -1,0 +1,1226 @@
+-- Anime Pixel Legend [APL] Auto-Farm + Gamepass/UI Hook + STAR HUB Overhead GUI (Combined)
+
+repeat
+	task.wait()
+until game:IsLoaded()
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+	task.wait(0.1)
+	LocalPlayer = Players.LocalPlayer
+end
+
+local LOGO_URL = "https://raw.githubusercontent.com/wutthiphong-11/Ui/refs/heads/main/1797785383178.png"
+local HUB_NAME = "STAR HUB"
+
+local DEFAULT_CONFIG = {
+	Todo = {
+		["Summon"] = true,
+		["Best Team"] = true,
+		["Upgrade Heroes"] = true,
+		["Story"] = true,
+		["Boss Rush"] = true,
+		["Raid"] = true,
+		["World Boss"] = true,
+		["Pets"] = true,
+		["Gear"] = true,
+		["Upgrade Gear"] = false,
+		["Guild"] = true,
+		["Claim Rewards"] = true,
+	},
+	GemReserve = 0,
+	SalvageGear = "Common",
+	SellSparePets = true,
+	Codes = {},
+	Unlock = {
+		unlockAll = true,
+		passes = {
+			vip = true,
+			speed = true,
+			bag = true,
+			petbag = true,
+			autoskip = true,
+			drops = true,
+			instantcrest = true,
+		},
+		forceMaxSpeed = true,
+		skipSummonAnimations = true,
+		crestTargetRarity = 3,
+		showUnlockBanner = true,
+	},
+}
+
+local TIMINGS = {
+	LoopDelay = 3,
+	TeamEvery = 60,
+	ModeEvery = 15,
+	PowerMargin = 1,
+	LossBackoff = 600,
+	AntiAfkEvery = 90,
+	StatusEvery = 60,
+}
+
+local function mergeConfig(defaults, overrides)
+	local out = {}
+	for k, v in pairs(defaults) do
+		out[k] = v
+	end
+	if type(overrides) == "table" then
+		for k, v in pairs(overrides) do
+			if type(v) == "table" and type(out[k]) == "table" and k ~= "Codes" then
+				out[k] = mergeConfig(out[k], v)
+			else
+				out[k] = v
+			end
+		end
+	end
+	return out
+end
+
+local env = (type(getgenv) == "function" and getgenv()) or _G
+local config = mergeConfig(DEFAULT_CONFIG, env.APL_Config)
+
+local function isEnabled(feature)
+	return config.Todo[feature] == true
+end
+
+-- หยุดอินสแตนซ์เก่าก่อน (ทั้ง APL และ GamepassUnlocker)
+if env.APL and type(env.APL.stop) == "function" then
+	pcall(env.APL.stop)
+end
+if type(env.gamepassUnlocker) == "table" and type(env.gamepassUnlocker.reset) == "function" then
+	pcall(env.gamepassUnlocker.reset)
+end
+
+local apl = {
+	alive = true,
+	conns = {},
+}
+env.APL = apl
+
+local function log(...)
+	print("[APL]", ...)
+end
+
+-- ==========================================
+-- ส่วนที่ 0: STAR HUB Overhead GUI
+-- ==========================================
+local hubGui = {
+	billboard = nil,
+	statusLabel = nil,
+	charConn = nil,
+}
+
+local function destroyHubGui()
+	if hubGui.charConn then
+		pcall(function() hubGui.charConn:Disconnect() end)
+		hubGui.charConn = nil
+	end
+	if hubGui.billboard then
+		pcall(function() hubGui.billboard:Destroy() end)
+		hubGui.billboard = nil
+		hubGui.statusLabel = nil
+	end
+end
+
+local function mountHubGui(character)
+	if not apl.alive then return end
+	local head = character and (character:FindFirstChild("Head") or character:WaitForChild("Head", 10))
+	if not head then return end
+
+	if hubGui.billboard then
+		pcall(function() hubGui.billboard:Destroy() end)
+	end
+
+	local bb = Instance.new("BillboardGui")
+	bb.Name = "StarHubOverhead"
+	bb.Adornee = head
+	bb.Size = UDim2.new(0, 220, 0, 115)
+	bb.StudsOffset = Vector3.new(0, 3.2, 0)
+	bb.AlwaysOnTop = true
+	bb.MaxDistance = 120
+	bb.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+	local icon = Instance.new("ImageLabel")
+	icon.Name = "Logo"
+	icon.BackgroundTransparency = 1
+	icon.Size = UDim2.new(0, 64, 0, 64)
+	icon.Position = UDim2.new(0.5, -32, 0, 0)
+	icon.Image = LOGO_URL
+	icon.ScaleType = Enum.ScaleType.Fit
+	icon.Parent = bb
+
+	local title = Instance.new("TextLabel")
+	title.Name = "Title"
+	title.BackgroundTransparency = 1
+	title.Size = UDim2.new(1, 0, 0, 22)
+	title.Position = UDim2.new(0, 0, 0, 66)
+	title.Font = Enum.Font.GothamBlack
+	title.Text = HUB_NAME
+	title.TextColor3 = Color3.fromRGB(255, 255, 255)
+	title.TextStrokeTransparency = 0.2
+	title.TextScaled = true
+	title.Parent = bb
+
+	local status = Instance.new("TextLabel")
+	status.Name = "Status"
+	status.BackgroundTransparency = 1
+	status.Size = UDim2.new(1, 0, 0, 18)
+	status.Position = UDim2.new(0, 0, 0, 90)
+	status.Font = Enum.Font.GothamBold
+	status.Text = "ACTIVE • STARTING"
+	status.TextColor3 = Color3.fromRGB(120, 255, 190)
+	status.TextStrokeTransparency = 0.25
+	status.TextScaled = true
+	status.Parent = bb
+
+	hubGui.billboard = bb
+	hubGui.statusLabel = status
+end
+
+local function setHubStatus(text)
+	if hubGui.statusLabel and apl.alive then
+		hubGui.statusLabel.Text = text
+	end
+end
+
+if LocalPlayer.Character then
+	task.spawn(mountHubGui, LocalPlayer.Character)
+end
+hubGui.charConn = LocalPlayer.CharacterAdded:Connect(function(char)
+	task.spawn(mountHubGui, char)
+end)
+table.insert(apl.conns, hubGui.charConn)
+
+local function runAsClient(callback, ...)
+	if type(callback) ~= "function" then
+		return false, "invalid callback"
+	end
+	local hasGetter = type(getthreadidentity) == "function"
+	local hasSetter = type(setthreadidentity) == "function"
+	local prevId = hasGetter and select(2, pcall(getthreadidentity)) or 8
+	if type(prevId) ~= "number" then
+		prevId = 8
+	end
+	if hasSetter and prevId ~= 2 then
+		pcall(setthreadidentity, 2)
+	end
+	local ok, a, b, c = pcall(callback, ...)
+	if hasSetter and prevId ~= 2 then
+		pcall(setthreadidentity, prevId)
+	end
+	return ok, a, b, c
+end
+
+local function tryRequire(inst)
+	if not inst then
+		return nil
+	end
+	local ok, mod = pcall(require, inst)
+	if ok and type(mod) == "table" then
+		return mod
+	end
+	return nil
+end
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes", 60)
+local sharedFolder = ReplicatedStorage:WaitForChild("Shared", 60)
+local clientFolder = ReplicatedStorage:WaitForChild("Client", 60)
+if not (Remotes and sharedFolder and clientFolder) then
+	return
+end
+
+pcall(setthreadidentity, 2)
+
+local Modules = {}
+local modulesOk = pcall(function()
+	Modules.UI = require(clientFolder:WaitForChild("UI"))
+	Modules.Clock = require(clientFolder:WaitForChild("Clock"))
+	Modules.Net = require(sharedFolder:WaitForChild("Net"))
+	Modules.Defs = require(sharedFolder:WaitForChild("Defs"))
+	Modules.Meta = require(sharedFolder:WaitForChild("Meta"))
+	Modules.Balance = require(sharedFolder:WaitForChild("Balance"))
+	Modules.Crests = require(sharedFolder:WaitForChild("Crests"))
+	Modules.Banner = require(clientFolder:WaitForChild("BannerUI"))
+	Modules.Story = require(sharedFolder:WaitForChild("Story"))
+	Modules.Raid = require(sharedFolder:WaitForChild("Raid"))
+	Modules.Rush = require(sharedFolder:WaitForChild("BossRush"))
+	Modules.Pets = require(sharedFolder:WaitForChild("Pets"))
+	Modules.ShopUI = tryRequire(clientFolder:FindFirstChild("ShopUI"))
+	Modules.CrestsUI = tryRequire(clientFolder:FindFirstChild("CrestsUI"))
+	Modules.MoreUI = tryRequire(clientFolder:FindFirstChild("MoreUI"))
+end)
+if not modulesOk then
+	return
+end
+
+-- ==========================================
+-- ส่วนที่ 1: Gamepass / UI / Crest Hook
+-- ==========================================
+local unlockOpts = config.Unlock or DEFAULT_CONFIG.Unlock
+local cache = env.gamepassUnlocker or {}
+env.gamepassUnlocker = cache
+
+local originals = cache.originals or {}
+cache.originals = originals
+if not originals.hasPass then originals.hasPass = Modules.Defs.HasPass end
+if not originals.onData then originals.onData = Modules.UI.OnData end
+if not originals.setClock then originals.setClock = Modules.Clock.set end
+if not originals.showSpeed then originals.showSpeed = Modules.UI.ShowSpeed end
+if Modules.CrestsUI and not originals.instantCrest then
+	originals.instantCrest = Modules.CrestsUI.Instant
+end
+
+if cache.originalVipTag == nil then
+	local okAttr, vipVal = pcall(function()
+		return LocalPlayer:GetAttribute("VIP")
+	end)
+	cache.originalVipTag = (okAttr and vipVal == true)
+end
+
+local unlockActive = true
+local lastProfile = nil
+local updatingSpeed = false
+local crestBusy = false
+
+local passCatalog = (type(Modules.Defs.GamePasses) == "table" and #Modules.Defs.GamePasses > 0)
+	and Modules.Defs.GamePasses
+	or {
+		{ key = "vip", id = 2075926651 },
+		{ key = "speed", id = 2075380687 },
+		{ key = "bag", id = 2075980738 },
+		{ key = "petbag", id = 2075542770 },
+		{ key = "autoskip", id = 2074504677 },
+		{ key = "drops", id = 2094393419 },
+		{ key = "instantcrest", id = 2100116130 },
+	}
+
+local function hasPassEnabled(passKey)
+	if not unlockActive or type(passKey) ~= "string" then
+		return false
+	end
+	return unlockOpts.unlockAll or (unlockOpts.passes and unlockOpts.passes[passKey] == true)
+end
+
+local function isPlayerProfile(profile)
+	if type(profile) ~= "table" then
+		return false
+	end
+	if profile == lastProfile then
+		return true
+	end
+	local ok, cur = pcall(Modules.UI.Data)
+	if ok and profile == cur then
+		return true
+	end
+	return rawget(profile, "passes") ~= nil and rawget(profile, "gems") ~= nil
+end
+
+local function syncProfilePasses(profile)
+	if type(profile) ~= "table" then
+		return 0
+	end
+	if cache.ownedPasses == nil or profile ~= lastProfile then
+		cache.ownedPasses = type(profile.passOwn) == "table" and table.clone(profile.passOwn) or {}
+		cache.passIds = type(profile.passes) == "table" and table.clone(profile.passes) or {}
+		lastProfile = profile
+	end
+
+	local ownedMap = cache.ownedPasses
+	local passList = cache.passIds
+
+	profile.passOwn = type(profile.passOwn) == "table" and profile.passOwn or {}
+	for k, v in pairs(ownedMap) do
+		profile.passOwn[k] = v
+	end
+
+	local rebuilt, seen = {}, {}
+	for _, rawId in ipairs(passList) do
+		local numId = tonumber(rawId)
+		if numId and not seen[numId] then
+			seen[numId] = true
+			table.insert(rebuilt, numId)
+		end
+	end
+
+	local unlockedCount = 0
+	for _, entry in ipairs(passCatalog) do
+		local enabled = hasPassEnabled(entry.key)
+		if enabled then
+			profile.passOwn[entry.key] = true
+			if entry.id and entry.id ~= 0 and not seen[entry.id] then
+				seen[entry.id] = true
+				table.insert(rebuilt, entry.id)
+			end
+		end
+		if enabled or ownedMap[entry.key] == true then
+			unlockedCount += 1
+		end
+	end
+	profile.passes = rebuilt
+
+	if hasPassEnabled("autoskip") and unlockOpts.skipSummonAnimations then
+		profile.opts = type(profile.opts) == "table" and profile.opts or {}
+		profile.opts.skipSummon = true
+		profile.opts.hideSummon = true
+	end
+	if hasPassEnabled("speed") and unlockOpts.forceMaxSpeed then
+		profile.speed = Modules.Defs.Speeds or 3
+	end
+
+	pcall(function()
+		LocalPlayer:SetAttribute("VIP", hasPassEnabled("vip") or (cache.originalVipTag == true))
+	end)
+
+	return unlockedCount
+end
+
+local function callNetRemote(remoteName, ...)
+	local args = { ... }
+	return pcall(function()
+		return Modules.Net.Func(remoteName):InvokeServer(table.unpack(args))
+	end)
+end
+
+local function showNotice(msg)
+	if Modules.UI.toast then
+		pcall(runAsClient, Modules.UI.toast, msg)
+	end
+end
+
+local function processCrestQueue(fighterKey, totalRolls, targetRarity)
+	if crestBusy then
+		return
+	end
+	crestBusy = true
+
+	task.spawn(function()
+		pcall(setthreadidentity, 8)
+		local ok, profile = runAsClient(Modules.UI.Data)
+		if not ok or type(profile) ~= "table" then
+			crestBusy = false
+			return
+		end
+
+		if profile.crestPending then
+			crestBusy = false
+			showNotice("RESOLVE PENDING CREST FIRST")
+			if Modules.CrestsUI and Modules.CrestsUI.WatchPending then
+				runAsClient(Modules.CrestsUI.WatchPending)
+			end
+			return
+		end
+
+		local bulkOk, bulkResult = callNetRemote("Crest", "bulk", { fighterKey, totalRolls })
+		if bulkOk and type(bulkResult) == "table" and bulkResult.ok then
+			crestBusy = false
+			runAsClient(originals.onData, profile)
+			return
+		end
+
+		for _ = 1, totalRolls do
+			if not unlockActive or not apl.alive then
+				break
+			end
+			local rollOk, response = callNetRemote("Crest", "auto", { fighterKey, targetRarity })
+			if not rollOk or type(response) ~= "table" or not response.ok then
+				break
+			end
+			local res = response.res
+			if type(res) == "table" then
+				if res.hit then
+					if res.pending and not (type(profile.crests) == "table" and profile.crests[fighterKey]) then
+						callNetRemote("Crest", "replace")
+					end
+					break
+				end
+				if res.out then
+					break
+				end
+			end
+			task.wait(0.03)
+		end
+
+		crestBusy = false
+		local okFresh, fresh = runAsClient(Modules.UI.Data)
+		if okFresh and type(fresh) == "table" then
+			local offline = fresh.offline
+			fresh.offline = nil
+			runAsClient(originals.onData, fresh)
+			fresh.offline = offline
+		end
+	end)
+end
+
+Modules.Defs.HasPass = function(profile, passKey)
+	if hasPassEnabled(passKey) and isPlayerProfile(profile) then
+		return true
+	end
+	return originals.hasPass(profile, passKey)
+end
+
+Modules.UI.OnData = function(profile, ...)
+	if unlockActive and type(profile) == "table" then
+		syncProfilePasses(profile)
+	end
+	local ok, r1, r2 = runAsClient(originals.onData, profile, ...)
+	if not ok then
+		warn("UI.OnData error:", r1)
+	end
+	if unlockActive and hasPassEnabled("speed") and unlockOpts.forceMaxSpeed then
+		updatingSpeed = true
+		runAsClient(originals.setClock, Modules.Defs.Speeds or 3)
+		runAsClient(originals.showSpeed, Modules.Defs.Speeds or 3)
+		updatingSpeed = false
+	end
+	return r1, r2
+end
+
+Modules.Clock.set = function(speedValue, ...)
+	if unlockActive and not updatingSpeed and hasPassEnabled("speed") and unlockOpts.forceMaxSpeed then
+		speedValue = Modules.Defs.Speeds or 3
+	end
+	return originals.setClock(speedValue, ...)
+end
+
+Modules.UI.ShowSpeed = function(speedValue, ...)
+	if unlockActive and not updatingSpeed and hasPassEnabled("speed") and unlockOpts.forceMaxSpeed then
+		speedValue = Modules.Defs.Speeds or 3
+	end
+	return originals.showSpeed(speedValue, ...)
+end
+
+if Modules.CrestsUI and originals.instantCrest then
+	Modules.CrestsUI.Instant = function(fighterKey, rollAmount)
+		local realOwned = cache.ownedPasses or {}
+		if not unlockActive or realOwned.instantcrest == true or not hasPassEnabled("instantcrest") then
+			return originals.instantCrest(fighterKey, rollAmount)
+		end
+		local count = math.clamp(math.floor(tonumber(rollAmount) or 0), 1, tonumber(Modules.Crests.BulkMax) or 10000)
+		local ok, profile = runAsClient(Modules.UI.Data)
+		local tokens = (ok and type(profile) == "table" and tonumber(profile.crestTokens)) or 0
+		local cost = count * (tonumber(Modules.Crests.RollCost) or 1)
+		if tokens < cost then
+			showNotice("NOT ENOUGH CREST TOKENS")
+			return
+		end
+		processCrestQueue(fighterKey, count, unlockOpts.crestTargetRarity)
+	end
+end
+
+cache.reset = function()
+	unlockActive = false
+	crestBusy = false
+
+	if originals.hasPass then Modules.Defs.HasPass = originals.hasPass end
+	if originals.onData then Modules.UI.OnData = originals.onData end
+	if originals.setClock then Modules.Clock.set = originals.setClock end
+	if originals.showSpeed then Modules.UI.ShowSpeed = originals.showSpeed end
+	if Modules.CrestsUI and originals.instantCrest then
+		Modules.CrestsUI.Instant = originals.instantCrest
+	end
+
+	local ok, cur = runAsClient(Modules.UI.Data)
+	if ok and type(cur) == "table" then
+		if type(cache.ownedPasses) == "table" then cur.passOwn = table.clone(cache.ownedPasses) end
+		if type(cache.passIds) == "table" then cur.passes = table.clone(cache.passIds) end
+		local offline = cur.offline
+		cur.offline = nil
+		if originals.onData then runAsClient(originals.onData, cur) end
+		cur.offline = offline
+	end
+
+	pcall(function()
+		LocalPlayer:SetAttribute("VIP", cache.originalVipTag == true)
+	end)
+end
+
+apl.stop = function()
+	apl.alive = false
+	destroyHubGui()
+	for _, conn in ipairs(apl.conns) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	pcall(cache.reset)
+end
+
+do
+	local okInit, initProfile = runAsClient(Modules.UI.Data)
+	local totalUnlocked = 0
+	if okInit and type(initProfile) == "table" then
+		totalUnlocked = syncProfilePasses(initProfile)
+		local offline = initProfile.offline
+		initProfile.offline = nil
+		runAsClient(originals.onData, initProfile)
+		initProfile.offline = offline
+
+		if Modules.ShopUI and Modules.ShopUI.Refresh then runAsClient(Modules.ShopUI.Refresh) end
+		if Modules.UI.RefreshAutoSkip then runAsClient(Modules.UI.RefreshAutoSkip) end
+		if Modules.CrestsUI and Modules.CrestsUI.OnData then runAsClient(Modules.CrestsUI.OnData, initProfile) end
+		if Modules.MoreUI and Modules.MoreUI.OnData then runAsClient(Modules.MoreUI.OnData, initProfile) end
+	end
+
+	if hasPassEnabled("speed") and unlockOpts.forceMaxSpeed then
+		updatingSpeed = true
+		runAsClient(originals.setClock, Modules.Defs.Speeds or 3)
+		runAsClient(originals.showSpeed, Modules.Defs.Speeds or 3)
+		updatingSpeed = false
+	end
+
+	if unlockOpts.showUnlockBanner and totalUnlocked > 0 and Modules.UI.PassBought then
+		runAsClient(Modules.UI.PassBought, { key = "all", name = "ALL GAMEPASSES" })
+	end
+end
+
+-- ==========================================
+-- ส่วนที่ 2: Auto-Farm Helpers & Modes
+-- ==========================================
+local function getData()
+	local ok, data = pcall(Modules.UI.Data)
+	if ok and type(data) == "table" then
+		return data
+	end
+	return nil
+end
+
+local function invokeRemote(name, ...)
+	local remote = Remotes:FindFirstChild(name)
+	if not remote then
+		return nil
+	end
+	local ok, res = pcall(remote.InvokeServer, remote, ...)
+	if ok and type(res) == "table" then
+		return res
+	end
+	return nil
+end
+
+local function fireRemote(name, ...)
+	local remote = Remotes:FindFirstChild(name)
+	if remote then
+		pcall(remote.FireServer, remote, ...)
+	end
+end
+
+local cooldowns = {}
+local function cooldownReady(key, interval)
+	local now = os.clock()
+	if cooldowns[key] and (now - cooldowns[key]) < interval then
+		return false
+	end
+	cooldowns[key] = now
+	return true
+end
+
+local function serverNow()
+	local ok, now = pcall(Modules.Defs.ServerNow)
+	if ok and now then
+		return now
+	end
+	return os.time()
+end
+
+local function heroPower(data, uid)
+	local ok, power = pcall(function()
+		return Modules.Meta.Power(Modules.Meta.FighterStats(data, uid))
+	end)
+	if ok then
+		local num = tonumber(power)
+		if num then
+			return num
+		end
+	end
+	return 0
+end
+
+local function teamPower(data)
+	local ok, power = pcall(Modules.Meta.TeamPower, data)
+	if ok then
+		local num = tonumber(power)
+		if num then
+			return num
+		end
+	end
+	return 0
+end
+
+local modeState = { cur = "unknown", expire = os.clock() + 20, lock = 0 }
+local lossTimes = {}
+
+local MODE_MAP = {
+	story = "story", rush = "rush", raid = "raid",
+	wb = "worldboss", worldboss = "worldboss", erush = "erush",
+	dungeon = "dungeon", arena = "arena", gboss = "gboss", duel = "duel",
+}
+
+local MODE_TIMEOUTS = {
+	story = 900, rush = 900, raid = 900, worldboss = 330,
+	erush = 600, dungeon = 900, arena = 300, gboss = 600, duel = 300,
+}
+
+local function setMode(mode, lockSec)
+	modeState.cur = mode
+	modeState.expire = os.clock() + (MODE_TIMEOUTS[mode] or 600)
+	if lockSec then
+		modeState.lock = os.clock() + lockSec
+	end
+end
+
+local battleRemote = Remotes:FindFirstChild("Battle")
+if battleRemote then
+	table.insert(apl.conns, battleRemote.OnClientEvent:Connect(function(event, payload)
+		if event == "state" or event == "wave" then
+			local matched = nil
+			if type(payload) == "table" then
+				for k, modeName in pairs(MODE_MAP) do
+					if payload[k] ~= nil then
+						matched = modeName
+						break
+					end
+				end
+			end
+			if matched then
+				setMode(matched)
+			elseif modeState.lock <= os.clock() then
+				modeState.cur = "infinite"
+			end
+		elseif event == "storyend" and type(payload) == "table" then
+			if payload.win == false then
+				lossTimes.story = os.clock()
+				log("story lost at stage", payload.stage)
+			elseif payload.win and payload.gems then
+				log("story stage", payload.stage, "cleared +" .. tostring(payload.gems) .. " gems")
+			end
+		elseif event == "rushend" and type(payload) == "table" then
+			if payload.result ~= "win" then
+				lossTimes.rush = os.clock()
+			end
+			log("boss rush", payload.result, "reached", payload.reached, "/", payload.of)
+			modeState.expire = os.clock() + 5
+		elseif event == "raidend" then
+			if type(payload) == "table" and payload.win == false then
+				lossTimes.raid = os.clock()
+			end
+			log("raid ended", type(payload) ~= "table" and "" or tostring(payload.win))
+			modeState.expire = os.clock() + 5
+		end
+	end))
+end
+
+local function isIdle()
+	if os.clock() < modeState.lock then
+		return false
+	end
+	if modeState.cur == "infinite" then
+		return true
+	end
+	return os.clock() > modeState.expire
+end
+
+local function isInLossBackoff(mode)
+	local t = lossTimes[mode]
+	if t then
+		return (os.clock() - t) < TIMINGS.LossBackoff
+	end
+	return nil
+end
+
+local function finishTutorial(data)
+	if data.tut == 2 then return end
+	if data.tut == 0 then
+		local res = invokeRemote("Tutorial", "pull")
+		log("tutorial free summon", res and res.ok)
+		task.wait(1)
+	end
+	local res = invokeRemote("Tutorial", "done")
+	log("tutorial done", res and res.ok, res and res.gems)
+	pcall(function()
+		LocalPlayer.PlayerGui.RollBrawl.HUD.Tutorial.Visible = false
+	end)
+end
+
+local function syncSettings(data)
+	local ok, maxSpeed = pcall(Modules.Defs.MaxSpeed, data)
+	local targetSpeed = (ok and tonumber(maxSpeed)) or 1
+	if (data.speed and data.speed < targetSpeed) or (not data.speed and targetSpeed > 1) then
+		fireRemote("Setting", "speed", targetSpeed)
+	end
+	if data.auto == false then
+		fireRemote("Setting", "auto", true)
+	end
+	if data.opts and data.opts.skipSummon ~= true then
+		fireRemote("Setting", "opt", { "skipSummon", true })
+	end
+	if isEnabled("Story") and data.storyAuto ~= true then
+		fireRemote("Setting", "storyAuto", true)
+	end
+	if isEnabled("Boss Rush") and data.opts and data.opts.rushAuto ~= true then
+		fireRemote("Setting", "opt", { "rushAuto", true })
+	end
+end
+
+local function claimRewards(data)
+	if data.daily and data.daily.claimed == false then
+		invokeRemote("Claim", "daily")
+	end
+	local allRes = invokeRemote("Claim", "all")
+	if allRes and allRes.ok and allRes.reward then
+		log("quest rewards", allRes.reward.count)
+	end
+	if data.quest and data.quest.bonus == false then
+		invokeRemote("Claim", "bonus")
+	end
+	invokeRemote("Claim", "offline")
+	invokeRemote("Claim", "group")
+
+	local quest = data.quest or {}
+	for _, mission in ipairs(Modules.Meta.Missions or {}) do
+		local prog = (quest.prog and quest.prog[mission.stat]) or 0
+		if not (quest.done and quest.done[mission.id]) and prog >= (mission.goal or math.huge) then
+			invokeRemote("Claim", "mission", mission.id)
+			task.wait(0.3)
+		end
+	end
+
+	for _, milestone in ipairs(Modules.Meta.Milestones or {}) do
+		if not (data.ms and data.ms[milestone.id]) then
+			local ok, prog = pcall(Modules.Meta.MilestoneProgress, data, milestone)
+			local num = ok and tonumber(prog)
+			if num and num >= (milestone.goal or math.huge) then
+				invokeRemote("Claim", "milestone", milestone.id)
+				task.wait(0.3)
+			end
+		end
+	end
+end
+
+local redeemedCodes = {}
+local function redeemCodes()
+	for _, code in ipairs(config.Codes or {}) do
+		if type(code) == "string" and code ~= "" and not redeemedCodes[code] then
+			redeemedCodes[code] = true
+			local res = invokeRemote("Code", code)
+			log("code", code, (res and res.ok) and "OK" or tostring(res and res.msg))
+			task.wait(1)
+		end
+	end
+end
+
+local function rollBanner(isFree)
+	local ok, featured, tierId = pcall(function()
+		return Modules.Banner.FeaturedNow(), Modules.Banner.TierId()
+	end)
+	if not ok then return nil end
+	if isFree then
+		return invokeRemote("Roll", 10, nil, "free", featured, nil)
+	end
+	return invokeRemote("Roll", 10, nil, nil, featured, tierId)
+end
+
+local function autoSummon(data)
+	local okFree, freeLeft = pcall(function()
+		return Modules.Defs.FreeLeft(data, Modules.Banner.Now())
+	end)
+	if okFree and tonumber(freeLeft) and freeLeft <= 0 then
+		rollBanner(true)
+		task.wait(2.2)
+	end
+
+	local okCost, costVal = pcall(function()
+		return Modules.Defs.SummonCost(data, 10, nil, Modules.Banner.Tier())
+	end)
+	local rollCost = (okCost and tonumber(costVal)) or 1000
+
+	for _ = 1, 10 do
+		if not apl.alive then return end
+		local curData = getData()
+		if not curData then return end
+		if (curData.gems or 0) - (config.GemReserve or 0) < rollCost then return end
+		local res = rollBanner(false)
+		if not (res and res.ok) then return end
+		task.wait(2.2)
+	end
+end
+
+local function upgradeHeroes(data)
+	for uid, count in pairs(data.dupes or {}) do
+		local left = tonumber(count) or 0
+		while apl.alive and left > 0 do
+			local res = invokeRemote("Level", "dupe", uid)
+			if not (res and res.ok) then break end
+			left = tonumber(res.left) or 0
+			task.wait(0.4)
+		end
+	end
+
+	local curData = getData() or data
+	for uid in pairs(curData.owned or {}) do
+		if not (curData.evo and curData.evo[uid]) then
+			local ok, canAwaken = pcall(Modules.Defs.CanAwaken, curData, uid)
+			if ok and canAwaken then
+				invokeRemote("Evolve", uid)
+				task.wait(0.5)
+			end
+		end
+	end
+
+	curData = getData() or curData
+	if not (curData.scrolls and curData.team) then return end
+
+	local scrollOrder = {}
+	for _, sc in ipairs(Modules.Balance.Scrolls or {}) do
+		table.insert(scrollOrder, 1, sc.id)
+	end
+
+	for _, scrollId in ipairs(scrollOrder) do
+		local uses = 0
+		while apl.alive and (tonumber(curData.scrolls[scrollId]) or 0) > 0 and uses < 12 do
+			uses += 1
+			local target, minPow = nil, math.huge
+			for _, uid in ipairs(curData.team) do
+				local pow = heroPower(curData, uid)
+				if pow < minPow then
+					minPow = pow
+					target = uid
+				end
+			end
+			if not target then break end
+			local have = tonumber(curData.scrolls[scrollId]) or 1
+			local res = invokeRemote("Level", "scroll", target, scrollId, math.min(10, have))
+			if not (res and res.ok) then break end
+			task.wait(0.4)
+			curData = getData() or curData
+		end
+	end
+end
+
+local function applyBestTeam(data)
+	local heroes = {}
+	for uid in pairs(data.owned or {}) do
+		table.insert(heroes, { k = uid, p = heroPower(data, uid) })
+	end
+	table.sort(heroes, function(a, b) return a.p > b.p end)
+
+	local teamSize = Modules.Defs.TeamSize or 4
+	local bestTeam, curSet = {}, {}
+	for i = 1, math.min(teamSize, #heroes) do
+		bestTeam[i] = heroes[i].k
+	end
+	for _, uid in ipairs(data.team or {}) do
+		curSet[uid] = true
+	end
+
+	if #bestTeam ~= 0 then
+		local same = (#bestTeam == #(data.team or {}))
+		if same then
+			for _, uid in ipairs(bestTeam) do
+				if not curSet[uid] then same = false break end
+			end
+		end
+		if same then return end
+		fireRemote("SetTeam", bestTeam)
+		log("team ->", table.concat(bestTeam, ", "))
+	end
+end
+
+local RARITY_RANK = { None = 0, Common = 1, Rare = 2, Epic = 3 }
+
+local function evalHeroWithGear(data, heroUid, equipSlots)
+	local equipCopy = {}
+	for k, v in pairs(data.equip or {}) do equipCopy[k] = v end
+	equipCopy[heroUid] = equipSlots
+	return heroPower(setmetatable({ equip = equipCopy }, { __index = data }), heroUid)
+end
+
+local function autoGear(data)
+	if not (data.gear and data.team) then return end
+	local curData = data
+	local gearSlots = Modules.Meta.GearSlots or 2
+	local equippedBy = {}
+	for uid, slots in pairs(curData.equip or {}) do
+		for _, gid in ipairs(slots) do
+			if gid ~= "" then equippedBy[gid] = uid end
+		end
+	end
+
+	for _, heroUid in ipairs(curData.team) do
+		curData = getData() or curData
+		local heroSlots = {}
+		local curEquip = (curData.equip and curData.equip[heroUid]) or {}
+		for slot = 1, gearSlots do heroSlots[slot] = curEquip[slot] or "" end
+
+		for slot = 1, gearSlots do
+			local bestGid = heroSlots[slot]
+			local bestPow = evalHeroWithGear(curData, heroUid, heroSlots)
+			local usedTypes = {}
+			for other = 1, gearSlots do
+				if other ~= slot and heroSlots[other] ~= "" and curData.gear[heroSlots[other]] then
+					usedTypes[curData.gear[heroSlots[other]].t] = true
+				end
+			end
+			for gid, g in pairs(curData.gear) do
+				if not equippedBy[gid] and not usedTypes[g.t] then
+					local cand = table.clone(heroSlots)
+					cand[slot] = gid
+					local candPow = evalHeroWithGear(curData, heroUid, cand)
+					if candPow > bestPow + 0.5 then
+						bestPow = candPow
+						bestGid = gid
+					end
+				end
+			end
+			if bestGid ~= heroSlots[slot] then
+				local res = invokeRemote("Gear", "equip", heroUid, slot, bestGid)
+				if res and res.ok then
+					if heroSlots[slot] ~= "" then equippedBy[heroSlots[slot]] = nil end
+					equippedBy[bestGid] = heroUid
+					heroSlots[slot] = bestGid
+				end
+				task.wait(0.4)
+			end
+		end
+	end
+
+	if isEnabled("Upgrade Gear") then
+		curData = getData() or curData
+		local maxLevel = Modules.Meta.GearMaxLevel or 5
+		local upgrades = 0
+		for gid in pairs(equippedBy) do
+			local g = curData.gear[gid]
+			if g and (g.l or 0) < maxLevel and upgrades < 4 then
+				local okCost, cost = pcall(Modules.Meta.UpgradeCost, g)
+				if okCost and ((curData.gems or 0) - (config.GemReserve or 0)) >= (tonumber(cost) or math.huge) then
+					local res = invokeRemote("Gear", "upgrade", gid)
+					if res and res.ok then
+						upgrades += 1
+						task.wait(0.4)
+						curData = getData() or curData
+					end
+				end
+			end
+		end
+	end
+
+	local maxRarity = RARITY_RANK[config.SalvageGear]
+	if maxRarity and maxRarity > 0 then
+		curData = getData() or curData
+		local toSalvage = {}
+		for gid, g in pairs(curData.gear) do
+			local okWorn, wearer = pcall(Modules.Meta.Wearer, curData, gid)
+			if not equippedBy[gid] and not (okWorn and wearer) and (tonumber(g.r) or 99) <= maxRarity then
+				table.insert(toSalvage, gid)
+			end
+		end
+		if #toSalvage > 0 then
+			invokeRemote("Gear", "salvagemany", toSalvage)
+		end
+	end
+end
+
+local function autoPets(data)
+	local curData = data
+	for kind in pairs(Modules.Pets.EggKind or { pet = true }) do
+		while true do
+			local okEggs, eggs = pcall(Modules.Pets.Eggs, curData, kind)
+			local okRoom, room = pcall(Modules.Pets.Room, curData)
+			local count = math.min((okEggs and tonumber(eggs)) or 0, (okRoom and tonumber(room)) or 0, Modules.Pets.HatchMany or 10)
+			if count <= 0 then break end
+			invokeRemote("Pet", kind == "beast" and "beast" or "hatch", count)
+			task.wait(1)
+			curData = getData() or curData
+		end
+	end
+
+	local bestScore, bestPetId = -1, nil
+	for pid, pet in pairs(curData.petBag or {}) do
+		local okDef, def = pcall(Modules.Pets.Def, pet.k)
+		if okDef and def and not def.beast then
+			local okQual, qual = pcall(Modules.Pets.Quality, pet.k, pet.s)
+			local score = (def.rarity or 0) * 1000 + (tonumber(pet.st) or 0) * 100 + (pet.sh and 50 or 0) + ((okQual and tonumber(qual) or 0) * 10)
+			if score > bestScore then
+				bestScore = score
+				bestPetId = pid
+			end
+		end
+	end
+
+	if bestPetId and bestPetId ~= curData.petId then
+		invokeRemote("Pet", "equip", bestPetId)
+	end
+
+	if config.SellSparePets then
+		local okEx, extras = pcall(Modules.Pets.Extras, curData)
+		if okEx and type(extras) == "table" and #extras > 0 then
+			invokeRemote("Pet", "extras")
+		end
+	end
+end
+
+local function autoGuild(data)
+	if type(data.guild) ~= "string" or data.guild == "" then return end
+	invokeRemote("Guild", "claim")
+	invokeRemote("Guild", "bossclaim")
+end
+
+local cachedWorldBoss = nil
+local function tryWorldBoss()
+	if cooldownReady("wbview", 60) then
+		cachedWorldBoss = invokeRemote("WorldBoss", "view")
+	end
+	local wb = cachedWorldBoss
+	if wb and wb.ok and wb.up and not wb.dead and (tonumber(wb.leavesIn) or 0) > 20 then
+		local res = invokeRemote("WorldBoss", "fight")
+		if res and res.ok then
+			setMode("worldboss", 20)
+			cachedWorldBoss = nil
+			return true
+		end
+	end
+	return false
+end
+
+local function nextStoryStage(data)
+	local pick = nil
+	for _, diff in ipairs(Modules.Story.Diffs or {}) do
+		local okDiff, diffUnlocked = pcall(Modules.Story.DiffUnlocked, data, diff.id)
+		local prog = data[diff.key]
+		if okDiff and diffUnlocked and type(prog) == "table" then
+			for stage = 1, (Modules.Story.Count or 0) do
+				local okStage, stageUnlocked = pcall(Modules.Story.Unlocked, prog, stage)
+				if okStage and stageUnlocked and (tonumber(prog[stage]) or 0) == 0 then
+					pick = { stage = stage, diff = diff.id }
+					break
+				end
+			end
+		end
+	end
+	return pick
+end
+
+local function tryStory(data)
+	if isInLossBackoff("story") then return false end
+	local pick = nextStoryStage(data)
+	if not pick then return false end
+	local res = invokeRemote("Story", "start", pick.stage, pick.diff)
+	if res and res.ok then
+		setMode("story", 20)
+		return true
+	end
+	lossTimes.story = os.clock()
+	return false
+end
+
+local function tryBossRush(data)
+	if isInLossBackoff("rush") then return false end
+	local okRest, rest = pcall(Modules.Rush.RestLeft, data.rushClearAt, serverNow())
+	if not okRest or not tonumber(rest) or tonumber(rest) > 0 then return false end
+	local rush = Modules.Rush.Rushes and Modules.Rush.Rushes[1]
+	if not rush then return false end
+	local okRec, recPow = pcall(Modules.Rush.RecPower, rush, 1)
+	if not okRec or teamPower(data) < (tonumber(recPow) or math.huge) * TIMINGS.PowerMargin then return false end
+	local res = invokeRemote("Rush", "start", rush.id)
+	if res and res.ok then
+		setMode("rush", 20)
+		return true
+	end
+	lossTimes.rush = os.clock()
+	return false
+end
+
+local function tryRaid(data)
+	if isInLossBackoff("raid") then return false end
+	local power = teamPower(data)
+	local bestDiff = nil
+	for i, diff in ipairs(Modules.Raid.Diffs or {}) do
+		if power >= (tonumber(diff.rec) or math.huge) * TIMINGS.PowerMargin then
+			bestDiff = i
+		end
+	end
+	if not bestDiff then return false end
+	local createRes = invokeRemote("Raid", "create", bestDiff, Modules.Raid.BossKey)
+	if createRes and createRes.ok then
+		task.wait(1)
+		local startRes = invokeRemote("Raid", "start")
+		if startRes and startRes.ok then
+			setMode("raid", 20)
+			return true
+		end
+		invokeRemote("Raid", "leave")
+	end
+	lossTimes.raid = os.clock()
+	return false
+end
+
+local function runModes(data)
+	if not isIdle() then return end
+	local curData = data
+	if isEnabled("Best Team") then
+		pcall(applyBestTeam, curData)
+		task.wait(1)
+		curData = getData() or curData
+	end
+	if isEnabled("World Boss") and tryWorldBoss() then return end
+	if isEnabled("Story") and tryStory(curData) then return end
+	if isEnabled("Boss Rush") and tryBossRush(curData) then return end
+	if isEnabled("Raid") and tryRaid(curData) then return end
+end
+
+-- Anti-AFK & Auto Re-queue
+pcall(function()
+	if type(getconnections) == "function" then
+		for _, conn in ipairs(getconnections(LocalPlayer.Idled)) do
+			conn:Disable()
+		end
+	end
+end)
+
+task.spawn(function()
+	pcall(setthreadidentity, 8)
+	local vim = game:GetService("VirtualInputManager")
+	while apl.alive do
+		task.wait(TIMINGS.AntiAfkEvery)
+		pcall(function()
+			vim:SendKeyEvent(true, Enum.KeyCode.RightShift, false, game)
+			task.wait(0.05)
+			vim:SendKeyEvent(false, Enum.KeyCode.RightShift, false, game)
+		end)
+	end
+end)
+
+table.insert(apl.conns, LocalPlayer.OnTeleport:Connect(function(state)
+	if state == Enum.TeleportState.Started and not apl.queued then
+		apl.queued = true
+		pcall(queue_on_teleport, "getgenv().APL_Config = getgenv().APL_Config\n" .. (env.APL_SOURCE or 'loadstring(readfile("apl_farm.lua"))()'))
+	end
+end))
+
+log("started (combined + unlocker + star hub) power =", teamPower(getData() or {}))
+redeemCodes()
+
+while apl.alive do
+	local data = getData()
+	if data then
+		pcall(finishTutorial, data)
+		if cooldownReady("settings", 30) then pcall(syncSettings, data) end
+		if isEnabled("Claim Rewards") and cooldownReady("claim", 120) then pcall(claimRewards, getData() or data) end
+		if isEnabled("Summon") and cooldownReady("summon", 20) then pcall(autoSummon, getData() or data) end
+		if isEnabled("Upgrade Heroes") and cooldownReady("heroes", 30) then pcall(upgradeHeroes, getData() or data) end
+		if isEnabled("Pets") and cooldownReady("pets", 60) then pcall(autoPets, getData() or data) end
+		if isEnabled("Gear") and cooldownReady("gear", 120) then pcall(autoGear, getData() or data) end
+		if isEnabled("Guild") and cooldownReady("guild", 300) then pcall(autoGuild, getData() or data) end
+		if isEnabled("Best Team") and isIdle() and cooldownReady("team", TIMINGS.TeamEvery) then pcall(applyBestTeam, getData() or data) end
+		if cooldownReady("modes", TIMINGS.ModeEvery) then pcall(runModes, getData() or data) end
+		if cooldownReady("status", TIMINGS.StatusEvery) then
+			local sd = getData() or data
+			local pwr = teamPower(sd)
+			log(string.format("mode=%s wave=%s best=%s gems=%s power=%d", modeState.cur, tostring(sd.wave), tostring(sd.best), tostring(sd.gems), pwr))
+			setHubStatus(string.format("ACTIVE • %s • PWR %d", string.upper(modeState.cur), pwr))
+		end
+	end
+	task.wait(TIMINGS.LoopDelay)
+end
