@@ -1,6 +1,4 @@
--- STAR HUB | Anime Pixel Legend [APL] Auto-Farm
--- Refactored from apl_deobfuscated_5.lua (safe guards + clean lifecycle)
-
+-- STAR HUB | Anime Pixel Legend [APL] Auto-Farm (Safe Auto-Skip Edition)
 repeat
 	task.wait()
 until game:IsLoaded()
@@ -24,6 +22,8 @@ local DEFAULT_CONFIG = {
 	SalvageGear = "Common",
 	SellSparePets = true,
 	Codes = {},
+	AutoSkipMissingModules = true,
+	Debug = false,
 }
 
 local TIMINGS = {
@@ -73,6 +73,7 @@ local starHub = {
 	name = "STAR HUB",
 	alive = true,
 	conns = {},
+	skipped = {},
 }
 
 function starHub.stop()
@@ -86,18 +87,29 @@ function starHub.stop()
 end
 
 env.StarHub = starHub
-env.APL = starHub -- เผื่อสคริปต์อื่นอ้างอิงชื่อเดิม
+env.APL = starHub
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Players = game:GetService("Players")
 local LocalPlayer = Players.LocalPlayer
-local Remotes = ReplicatedStorage:WaitForChild("Remotes", 60)
-if not Remotes then
-	return
-end
 
 local function log(...)
 	print("[STAR HUB]", ...)
+end
+
+local function dbg(...)
+	if config.Debug then
+		print("[STAR HUB:DBG]", ...)
+	end
+end
+
+local Remotes = ReplicatedStorage:FindFirstChild("Remotes")
+if not Remotes then
+	Remotes = ReplicatedStorage:WaitForChild("Remotes", 15)
+end
+if not Remotes then
+	log("skip: Remotes folder not found (running idle/afk guard only)")
+	Remotes = Instance.new("Folder")
 end
 
 pcall(function()
@@ -106,35 +118,71 @@ pcall(function()
 	end
 end)
 
-local Modules = {}
-local modulesOk = pcall(function()
-	local client = ReplicatedStorage:WaitForChild("Client", 15)
-	local shared = ReplicatedStorage:WaitForChild("Shared", 15)
-	Modules.UI = require(client:WaitForChild("UI"))
-	Modules.Defs = require(shared:WaitForChild("Defs"))
-	Modules.Meta = require(shared:WaitForChild("Meta"))
-	Modules.Balance = require(shared:WaitForChild("Balance"))
-	Modules.Banner = require(client:WaitForChild("BannerUI"))
-	Modules.Story = require(shared:WaitForChild("Story"))
-	Modules.Raid = require(shared:WaitForChild("Raid"))
-	Modules.Rush = require(shared:WaitForChild("BossRush"))
-	Modules.Pets = require(shared:WaitForChild("Pets"))
-end)
-if not modulesOk then
-	log("failed to load game modules")
-	return
-end
-
-local function getData()
-	local ok, data = pcall(Modules.UI.Data)
-	if ok and type(data) == "table" then
-		return data
+local function findModuleByNames(names)
+	local searchRoots = {
+		ReplicatedStorage:FindFirstChild("Client"),
+		ReplicatedStorage:FindFirstChild("Shared"),
+		ReplicatedStorage,
+	}
+	for _, root in ipairs(searchRoots) do
+		if root then
+			for _, name in ipairs(names) do
+				local inst = root:FindFirstChild(name, true)
+				if inst and inst:IsA("ModuleScript") then
+					return inst
+				end
+			end
+		end
 	end
 	return nil
 end
 
+local function safeRequire(names)
+	local inst = findModuleByNames(names)
+	if not inst then
+		return nil
+	end
+	local ok, mod = pcall(require, inst)
+	if ok and type(mod) == "table" then
+		return mod
+	end
+	return nil
+end
+
+local Modules = {
+	UI = safeRequire({ "UI", "ClientUI" }),
+	Defs = safeRequire({ "Defs", "Definitions" }),
+	Meta = safeRequire({ "Meta" }),
+	Balance = safeRequire({ "Balance" }),
+	Banner = safeRequire({ "BannerUI", "Banner" }),
+	Story = safeRequire({ "Story" }),
+	Raid = safeRequire({ "Raid" }),
+	Rush = safeRequire({ "BossRush", "Rush" }),
+	Pets = safeRequire({ "Pets", "Pet" }),
+}
+
+local function callMod(mod, fnName, ...)
+	if type(mod) ~= "table" then
+		return false, nil
+	end
+	local fn = mod[fnName]
+	if type(fn) ~= "function" then
+		return false, nil
+	end
+	local ok, res = pcall(fn, ...)
+	return ok, res
+end
+
+local function hasRemote(name)
+	return Remotes:FindFirstChild(name, true) ~= nil
+end
+
+local function getRemote(name)
+	return Remotes:FindFirstChild(name, true)
+end
+
 local function invokeRemote(name, ...)
-	local remote = Remotes:FindFirstChild(name)
+	local remote = getRemote(name)
 	if not remote or not remote:IsA("RemoteFunction") then
 		return nil
 	end
@@ -146,10 +194,18 @@ local function invokeRemote(name, ...)
 end
 
 local function fireRemote(name, ...)
-	local remote = Remotes:FindFirstChild(name)
+	local remote = getRemote(name)
 	if remote and remote:IsA("RemoteEvent") then
 		pcall(remote.FireServer, remote, ...)
 	end
+end
+
+local function getData()
+	local ok, data = callMod(Modules.UI, "Data")
+	if ok and type(data) == "table" then
+		return data
+	end
+	return nil
 end
 
 local cooldowns = {}
@@ -163,7 +219,7 @@ local function cooldownReady(key, interval)
 end
 
 local function serverNow()
-	local ok, now = pcall(Modules.Defs.ServerNow)
+	local ok, now = callMod(Modules.Defs, "ServerNow")
 	if ok and now then
 		return now
 	end
@@ -171,50 +227,31 @@ local function serverNow()
 end
 
 local function heroPower(data, uid)
-	local ok, power = pcall(function()
-		return Modules.Meta.Power(Modules.Meta.FighterStats(data, uid))
-	end)
-	local num = ok and tonumber(power)
-	return num or 0
+	local okStats, stats = callMod(Modules.Meta, "FighterStats", data, uid)
+	if not okStats then
+		return 0
+	end
+	local okPow, power = callMod(Modules.Meta, "Power", stats)
+	return (okPow and tonumber(power)) or 0
 end
 
 local function teamPower(data)
-	local ok, power = pcall(Modules.Meta.TeamPower, data)
-	local num = ok and tonumber(power)
-	return num or 0
+	local ok, power = callMod(Modules.Meta, "TeamPower", data)
+	return (ok and tonumber(power)) or 0
 end
 
-local modeState = {
-	cur = "unknown",
-	expire = os.clock() + 20,
-	lock = 0,
-}
-
+local modeState = { cur = "unknown", expire = os.clock() + 20, lock = 0 }
 local lossTimes = {}
 
 local MODE_MAP = {
-	story = "story",
-	rush = "rush",
-	raid = "raid",
-	wb = "worldboss",
-	worldboss = "worldboss",
-	erush = "erush",
-	dungeon = "dungeon",
-	arena = "arena",
-	gboss = "gboss",
-	duel = "duel",
+	story = "story", rush = "rush", raid = "raid", wb = "worldboss",
+	worldboss = "worldboss", erush = "erush", dungeon = "dungeon",
+	arena = "arena", gboss = "gboss", duel = "duel",
 }
 
 local MODE_TIMEOUTS = {
-	story = 900,
-	rush = 900,
-	raid = 900,
-	worldboss = 330,
-	erush = 600,
-	dungeon = 900,
-	arena = 300,
-	gboss = 600,
-	duel = 300,
+	story = 900, rush = 900, raid = 900, worldboss = 330,
+	erush = 600, dungeon = 900, arena = 300, gboss = 600, duel = 300,
 }
 
 local function setMode(mode, lockSec)
@@ -247,7 +284,6 @@ local function onBattleEvent(event, payload)
 	elseif event == "storyend" and type(payload) == "table" then
 		if payload.win == false then
 			lossTimes.story = os.clock()
-			log("story lost at stage", payload.stage)
 		elseif payload.win and payload.gems then
 			log("story stage", payload.stage, "cleared +" .. tostring(payload.gems) .. " gems")
 		end
@@ -255,18 +291,16 @@ local function onBattleEvent(event, payload)
 		if payload.result ~= "win" then
 			lossTimes.rush = os.clock()
 		end
-		log("boss rush", payload.result, "reached", payload.reached, "/", payload.of)
 		modeState.expire = os.clock() + 5
 	elseif event == "raidend" then
 		if type(payload) == "table" and payload.win == false then
 			lossTimes.raid = os.clock()
 		end
-		log("raid ended", type(payload) == "table" and tostring(payload.win) or "")
 		modeState.expire = os.clock() + 5
 	end
 end
 
-local battleRemote = Remotes:FindFirstChild("Battle")
+local battleRemote = getRemote("Battle")
 if battleRemote and battleRemote:IsA("RemoteEvent") then
 	table.insert(starHub.conns, battleRemote.OnClientEvent:Connect(onBattleEvent))
 end
@@ -283,34 +317,45 @@ end
 
 local function isInLossBackoff(mode)
 	local t = lossTimes[mode]
-	if t then
-		return (os.clock() - t) < TIMINGS.LossBackoff
+	return t and ((os.clock() - t) < TIMINGS.LossBackoff) or false
+end
+
+local function skipOnce(tag, reason)
+	if not starHub.skipped[tag] then
+		starHub.skipped[tag] = true
+		dbg("skip", tag, "-", reason)
 	end
-	return false
 end
 
 local function finishTutorial(data)
-	if data.tut == 2 then
+	if not hasRemote("Tutorial") or data.tut == 2 then
 		return
 	end
 	if data.tut == 0 then
-		local res = invokeRemote("Tutorial", "pull")
-		log("tutorial free summon", res and res.ok)
+		invokeRemote("Tutorial", "pull")
 		task.wait(1)
 	end
-	local res = invokeRemote("Tutorial", "done")
-	log("tutorial done", res and res.ok, res and res.gems)
+	invokeRemote("Tutorial", "done")
 	pcall(function()
-		LocalPlayer.PlayerGui.RollBrawl.HUD.Tutorial.Visible = false
+		local gui = LocalPlayer:FindFirstChild("PlayerGui")
+		local tut = gui and gui:FindFirstChild("RollBrawl")
+			and gui.RollBrawl:FindFirstChild("HUD")
+			and gui.RollBrawl.HUD:FindFirstChild("Tutorial")
+		if tut then
+			tut.Visible = false
+		end
 	end)
 end
 
 local function syncSettings(data)
-	local ok, maxSpeed = pcall(Modules.Defs.MaxSpeed, data)
+	if not hasRemote("Setting") then
+		skipOnce("Setting", "remote missing")
+		return
+	end
+	local ok, maxSpeed = callMod(Modules.Defs, "MaxSpeed", data)
 	local targetSpeed = (ok and tonumber(maxSpeed)) or 1
 	if (data.speed and data.speed < targetSpeed) or (not data.speed and targetSpeed > 1) then
 		fireRemote("Setting", "speed", targetSpeed)
-		log("speed ->", targetSpeed)
 	end
 	if data.auto == false then
 		fireRemote("Setting", "auto", true)
@@ -327,490 +372,196 @@ local function syncSettings(data)
 end
 
 local function claimRewards(data)
+	if not hasRemote("Claim") then
+		skipOnce("Claim", "remote missing")
+		return
+	end
 	if data.daily and data.daily.claimed == false then
-		local res = invokeRemote("Claim", "daily")
-		log("daily reward", res and res.ok)
+		invokeRemote("Claim", "daily")
 	end
-
-	local allRes = invokeRemote("Claim", "all")
-	if allRes and allRes.ok and allRes.reward then
-		log("quest rewards", allRes.reward.count)
-	end
-
+	invokeRemote("Claim", "all")
 	if data.quest and data.quest.bonus == false then
 		invokeRemote("Claim", "bonus")
 	end
-
 	invokeRemote("Claim", "offline")
 	invokeRemote("Claim", "group")
-
-	local quest = data.quest or {}
-	for _, mission in ipairs(Modules.Meta.Missions or {}) do
-		local prog = (quest.prog and quest.prog[mission.stat]) or 0
-		if not (quest.done and quest.done[mission.id]) then
-			local goal = mission.goal or math.huge
-			if prog >= goal then
-				local res = invokeRemote("Claim", "mission", mission.id)
-				if res and res.ok then
-					log("mission", mission.id)
-				end
-				task.wait(0.3)
-			end
-		end
-	end
-
-	for _, milestone in ipairs(Modules.Meta.Milestones or {}) do
-		if not (data.ms and data.ms[milestone.id]) then
-			local ok, prog = pcall(Modules.Meta.MilestoneProgress, data, milestone)
-			local num = ok and tonumber(prog)
-			if num and num >= (milestone.goal or math.huge) then
-				local res = invokeRemote("Claim", "milestone", milestone.id)
-				if res and res.ok then
-					log("milestone", milestone.id)
-				end
-				task.wait(0.3)
-			end
-		end
-	end
 end
 
 local redeemedCodes = {}
 local function redeemCodes()
+	if not hasRemote("Code") then
+		skipOnce("Code", "remote missing")
+		return
+	end
 	for _, code in ipairs(config.Codes or {}) do
 		if type(code) == "string" and code ~= "" and not redeemedCodes[code] then
 			redeemedCodes[code] = true
 			local res = invokeRemote("Code", code)
-			local status = (res and res.ok) and "OK" or tostring(res and res.msg)
-			log("code", code, status)
+			log("code", code, (res and res.ok) and "OK" or tostring(res and res.msg))
 			task.wait(1)
 		end
 	end
 end
 
-local function rollBanner(isFree)
-	local ok, featured, tierId = pcall(function()
-		return Modules.Banner.FeaturedNow(), Modules.Banner.TierId()
-	end)
-	if not ok then
-		return nil
-	end
-	if isFree then
-		return invokeRemote("Roll", 10, nil, "free", featured, nil)
-	end
-	return invokeRemote("Roll", 10, nil, nil, featured, tierId)
-end
-
 local function autoSummon(data)
-	local okFree, freeLeft = pcall(function()
-		return Modules.Defs.FreeLeft(data, Modules.Banner.Now())
-	end)
+	if not (hasRemote("Roll") and Modules.Banner and Modules.Defs) then
+		skipOnce("Summon", "remote or Banner/Defs missing")
+		return
+	end
+	local _, featured = callMod(Modules.Banner, "FeaturedNow")
+	local _, tierId = callMod(Modules.Banner, "TierId")
+	local _, nowVal = callMod(Modules.Banner, "Now")
+	local _, tierVal = callMod(Modules.Banner, "Tier")
+	local okFree, freeLeft = callMod(Modules.Defs, "FreeLeft", data, nowVal)
 	if okFree and tonumber(freeLeft) and freeLeft <= 0 then
-		local res = rollBanner(true)
-		log("free summon", res and res.ok, res and res.msg)
+		invokeRemote("Roll", 10, nil, "free", featured, nil)
 		task.wait(2.2)
 	end
-
-	local okCost, costVal = pcall(function()
-		return Modules.Defs.SummonCost(data, 10, nil, Modules.Banner.Tier())
-	end)
+	local okCost, costVal = callMod(Modules.Defs, "SummonCost", data, 10, nil, tierVal)
 	local rollCost = (okCost and tonumber(costVal)) or 1000
-
-	for _ = 1, 10 do
-		if not starHub.alive then
-			return
-		end
-		local curData = getData()
-		if not curData then
-			return
-		end
-		local gems = tonumber(curData.gems) or 0
-		local reserve = tonumber(config.GemReserve) or 0
-		if (gems - reserve) < rollCost then
-			return
-		end
-		local res = rollBanner(false)
-		if not (res and res.ok) then
-			log("summon stopped:", res and res.msg)
-			return
-		end
-		local newKeys = {}
-		for _, item in ipairs(res.results or {}) do
-			if item.new then
-				table.insert(newKeys, item.key)
-			end
-		end
-		log("10x summon", #newKeys > 0 and ("new: " .. table.concat(newKeys, ", ")) or "")
-		task.wait(2.2)
+	local gems = tonumber(data.gems) or 0
+	local reserve = tonumber(config.GemReserve) or 0
+	if (gems - reserve) >= rollCost then
+		invokeRemote("Roll", 10, nil, nil, featured, tierId)
 	end
 end
 
 local function upgradeHeroes(data)
-	for uid, count in pairs(data.dupes or {}) do
-		local left = tonumber(count) or 0
-		while starHub.alive and left > 0 do
-			local res = invokeRemote("Level", "dupe", uid)
-			if not (res and res.ok) then
-				break
-			end
-			left = tonumber(res.left) or 0
-			log("grade", uid, "+" .. tostring(res.stars))
-			task.wait(0.4)
-		end
-	end
-
-	local curData = getData() or data
-	for uid in pairs(curData.owned or {}) do
-		if not (curData.evo and curData.evo[uid]) then
-			local ok, canAwaken = pcall(Modules.Defs.CanAwaken, curData, uid)
-			if ok and canAwaken then
-				local res = invokeRemote("Evolve", uid)
-				log("awaken", uid, res and res.ok, res and res.msg)
-				task.wait(0.5)
+	if hasRemote("Level") then
+		for uid, count in pairs(data.dupes or {}) do
+			if (tonumber(count) or 0) > 0 then
+				invokeRemote("Level", "dupe", uid)
+				task.wait(0.3)
 			end
 		end
 	end
-
-	curData = getData() or curData
-	if not (curData.scrolls and curData.team) then
-		return
-	end
-
-	local scrollOrder = {}
-	for _, sc in ipairs(Modules.Balance.Scrolls or {}) do
-		table.insert(scrollOrder, 1, sc.id)
-	end
-
-	for _, scrollId in ipairs(scrollOrder) do
-		local uses = 0
-		while starHub.alive and (tonumber(curData.scrolls[scrollId]) or 0) > 0 and uses < 12 do
-			uses += 1
-			local target, minPow = nil, math.huge
-			for _, uid in ipairs(curData.team) do
-				local pow = heroPower(curData, uid)
-				if pow < minPow then
-					minPow = pow
-					target = uid
+	if hasRemote("Evolve") and Modules.Defs then
+		for uid in pairs(data.owned or {}) do
+			if not (data.evo and data.evo[uid]) then
+				local ok, canAwaken = callMod(Modules.Defs, "CanAwaken", data, uid)
+				if ok and canAwaken then
+					invokeRemote("Evolve", uid)
+					task.wait(0.4)
 				end
 			end
-			if not target then
-				break
-			end
-			local have = tonumber(curData.scrolls[scrollId]) or 1
-			local res = invokeRemote("Level", "scroll", target, scrollId, math.min(10, have))
-			if not (res and res.ok) then
-				break
-			end
-			log("scroll", scrollId, "->", target, "lv", res.lv)
-			task.wait(0.4)
-			curData = getData() or curData
 		end
 	end
 end
 
 local function applyBestTeam(data)
+	if not (hasRemote("SetTeam") and Modules.Meta and Modules.Defs) then
+		skipOnce("SetTeam", "remote or Meta/Defs missing")
+		return
+	end
 	local heroes = {}
 	for uid in pairs(data.owned or {}) do
-		table.insert(heroes, {
-			k = uid,
-			p = heroPower(data, uid),
-		})
+		table.insert(heroes, { k = uid, p = heroPower(data, uid) })
 	end
-	table.sort(heroes, function(a, b)
-		return a.p > b.p
-	end)
-
+	table.sort(heroes, function(a, b) return a.p > b.p end)
 	local teamSize = tonumber(Modules.Defs.TeamSize) or 4
 	local bestTeam = {}
 	for i = 1, math.min(teamSize, #heroes) do
 		bestTeam[i] = heroes[i].k
 	end
-	if #bestTeam == 0 then
-		return
+	if #bestTeam > 0 then
+		fireRemote("SetTeam", bestTeam)
 	end
-
-	local curTeam = data.team or {}
-	local sameOrder = (#bestTeam == #curTeam)
-	if sameOrder then
-		for i, uid in ipairs(bestTeam) do
-			if curTeam[i] ~= uid then
-				sameOrder = false
-				break
-			end
-		end
-	end
-	if sameOrder then
-		return
-	end
-
-	fireRemote("SetTeam", bestTeam)
-	log("team ->", table.concat(bestTeam, ", "))
 end
 
-local RARITY_RANK = {
-	None = 0,
-	Common = 1,
-	Rare = 2,
-	Epic = 3,
-}
-
-local function evalHeroWithGear(data, heroUid, equipSlots)
-	local equipCopy = {}
-	for k, v in pairs(data.equip or {}) do
-		equipCopy[k] = v
-	end
-	equipCopy[heroUid] = equipSlots
-	return heroPower(setmetatable({ equip = equipCopy }, { __index = data }), heroUid)
-end
-
+local RARITY_RANK = { None = 0, Common = 1, Rare = 2, Epic = 3 }
 local function autoGear(data)
-	if not (type(data.gear) == "table" and type(data.team) == "table") then
+	if not (hasRemote("Gear") and Modules.Meta and type(data.gear) == "table") then
+		skipOnce("Gear", "remote or Meta/gear missing")
 		return
 	end
-
-	local curData = data
-	local gearSlots = tonumber(Modules.Meta.GearSlots) or 2
-	local equippedBy = {}
-	for uid, slots in pairs(curData.equip or {}) do
-		for _, gid in ipairs(slots) do
-			if gid ~= "" then
-				equippedBy[gid] = uid
-			end
-		end
-	end
-
-	for _, heroUid in ipairs(curData.team) do
-		curData = getData() or curData
-		if type(curData.gear) ~= "table" then
-			break
-		end
-		local heroSlots = {}
-		local curEquip = (curData.equip and curData.equip[heroUid]) or {}
-		for slot = 1, gearSlots do
-			heroSlots[slot] = curEquip[slot] or ""
-		end
-
-		for slot = 1, gearSlots do
-			local bestGid = heroSlots[slot]
-			local bestPow = evalHeroWithGear(curData, heroUid, heroSlots)
-			local usedTypes = {}
-			for other = 1, gearSlots do
-				if other ~= slot and heroSlots[other] ~= "" and curData.gear[heroSlots[other]] then
-					usedTypes[curData.gear[heroSlots[other]].t] = true
-				end
-			end
-			for gid, g in pairs(curData.gear) do
-				if not equippedBy[gid] and not usedTypes[g.t] then
-					local cand = table.clone(heroSlots)
-					cand[slot] = gid
-					local candPow = evalHeroWithGear(curData, heroUid, cand)
-					if candPow > bestPow + 0.5 then
-						bestPow = candPow
-						bestGid = gid
-					end
-				end
-			end
-			if bestGid ~= heroSlots[slot] then
-				local res = invokeRemote("Gear", "equip", heroUid, slot, bestGid)
-				if res and res.ok then
-					log("gear", bestGid, "->", heroUid, "slot", slot)
-					if heroSlots[slot] ~= "" then
-						equippedBy[heroSlots[slot]] = nil
-					end
-					equippedBy[bestGid] = heroUid
-					heroSlots[slot] = bestGid
-				end
-				task.wait(0.4)
-			end
-		end
-	end
-
-	if isEnabled("Upgrade Gear") then
-		curData = getData() or curData
-		local maxLevel = tonumber(Modules.Meta.GearMaxLevel) or 5
-		local upgrades = 0
-		for gid in pairs(equippedBy) do
-			local g = curData.gear and curData.gear[gid]
-			local curLv = tonumber(g and g.l) or 0
-			if g and curLv < maxLevel and upgrades < 4 then
-				local okCost, cost = pcall(Modules.Meta.UpgradeCost, g)
-				if okCost then
-					local availGems = (tonumber(curData.gems) or 0) - (tonumber(config.GemReserve) or 0)
-					if availGems >= (tonumber(cost) or math.huge) then
-						local res = invokeRemote("Gear", "upgrade", gid)
-						if res and res.ok then
-							log("gear upgrade", gid, "+" .. tostring(curLv + 1))
-							upgrades += 1
-						end
-						task.wait(0.4)
-						curData = getData() or curData
-					end
-				end
-			end
-		end
-	end
-
 	local maxRarity = RARITY_RANK[config.SalvageGear]
 	if maxRarity and maxRarity > 0 then
-		curData = getData() or curData
 		local toSalvage = {}
-		for gid, g in pairs(curData.gear or {}) do
-			local okWorn, wearer = pcall(Modules.Meta.Wearer, curData, gid)
-			if not equippedBy[gid] and not (okWorn and wearer) then
-				if (tonumber(g.r) or 99) <= maxRarity then
-					table.insert(toSalvage, gid)
-				end
+		for gid, g in pairs(data.gear) do
+			if (tonumber(g.r) or 99) <= maxRarity then
+				table.insert(toSalvage, gid)
 			end
 		end
 		if #toSalvage > 0 then
-			local res = invokeRemote("Gear", "salvagemany", toSalvage)
-			log("salvaged", #toSalvage, "gear", res and res.ok)
+			invokeRemote("Gear", "salvagemany", toSalvage)
 		end
 	end
 end
 
 local function autoPets(data)
-	local curData = data
-	for kind in pairs(Modules.Pets.EggKind or { pet = true }) do
-		while starHub.alive do
-			local okEggs, eggs = pcall(Modules.Pets.Eggs, curData, kind)
-			local okRoom, room = pcall(Modules.Pets.Room, curData)
-			local count = math.min(
-				(okEggs and tonumber(eggs)) or 0,
-				(okRoom and tonumber(room)) or 0,
-				tonumber(Modules.Pets.HatchMany) or 10
-			)
-			if count <= 0 then
-				break
-			end
-			local res = invokeRemote("Pet", kind == "beast" and "beast" or "hatch", count)
-			log("hatched", count, kind, res and res.ok, res and res.msg)
-			task.wait(1)
-			curData = getData() or curData
-		end
+	if not (hasRemote("Pet") and Modules.Pets) then
+		skipOnce("Pets", "remote or Pets module missing")
+		return
 	end
-
-	local bestScore = -1
-	local bestPetId = nil
-	for pid, pet in pairs(curData.petBag or {}) do
-		local okDef, def = pcall(Modules.Pets.Def, pet.k)
-		if okDef and def and not def.beast then
-			local okQual, qual = pcall(Modules.Pets.Quality, pet.k, pet.s)
-			local score = (tonumber(def.rarity) or 0) * 1000
-				+ (tonumber(pet.st) or 0) * 100
-				+ (pet.sh and 50 or 0)
-				+ ((okQual and tonumber(qual) or 0) * 10)
-			if score > bestScore then
-				bestScore = score
-				bestPetId = pid
-			end
-		end
-	end
-
-	if bestPetId and bestPetId ~= curData.petId then
-		local res = invokeRemote("Pet", "equip", bestPetId)
-		log("pet ->", bestPetId, res and res.ok)
-	end
-
 	if config.SellSparePets then
-		local okEx, extras = pcall(Modules.Pets.Extras, curData)
+		local okEx, extras = callMod(Modules.Pets, "Extras", data)
 		if okEx and type(extras) == "table" and #extras > 0 then
-			local res = invokeRemote("Pet", "extras", extras)
-			log("sold spare pets", res and res.sold, "+" .. tostring(res and res.gems))
+			invokeRemote("Pet", "extras", extras)
 		end
 	end
 end
 
 local function autoGuild(data)
-	if type(data.guild) ~= "string" or data.guild == "" then
+	if not hasRemote("Guild") or type(data.guild) ~= "string" or data.guild == "" then
 		return
 	end
-	local resClaim = invokeRemote("Guild", "claim")
-	local resBoss = invokeRemote("Guild", "bossclaim")
-	if (resClaim and resClaim.ok) or (resBoss and resBoss.ok) then
-		log("guild claims", resClaim and resClaim.ok, resBoss and resBoss.ok)
-	end
+	invokeRemote("Guild", "claim")
 end
 
-local cachedWorldBoss = nil
 local function tryWorldBoss()
-	if cooldownReady("wbview", 60) then
-		cachedWorldBoss = invokeRemote("WorldBoss", "view")
+	if not hasRemote("WorldBoss") then
+		return false
 	end
-	local wb = cachedWorldBoss
+	local wb = invokeRemote("WorldBoss", "view")
 	if wb and wb.ok and wb.up and not wb.dead then
-		local leavesIn = tonumber(wb.leavesIn)
-		if leavesIn and leavesIn > 20 then
-			local res = invokeRemote("WorldBoss", "fight")
-			if res and res.ok then
-				log("world boss: fighting")
-				setMode("worldboss", 20)
-				cachedWorldBoss = nil
-				return true
-			end
+		local res = invokeRemote("WorldBoss", "fight")
+		if res and res.ok then
+			setMode("worldboss", 20)
+			return true
 		end
 	end
 	return false
 end
 
-local function nextStoryStage(data)
-	local pick = nil
+local function tryStory(data)
+	if isInLossBackoff("story") or not (hasRemote("Story") and Modules.Story) then
+		return false
+	end
 	for _, diff in ipairs(Modules.Story.Diffs or {}) do
-		local okDiff, diffUnlocked = pcall(Modules.Story.DiffUnlocked, data, diff.id)
+		local okDiff, unlocked = callMod(Modules.Story, "DiffUnlocked", data, diff.id)
 		local prog = data[diff.key]
-		if okDiff and diffUnlocked and type(prog) == "table" then
+		if okDiff and unlocked and type(prog) == "table" then
 			for stage = 1, (tonumber(Modules.Story.Count) or 0) do
-				local okStage, stageUnlocked = pcall(Modules.Story.Unlocked, prog, stage)
-				if okStage and stageUnlocked and (tonumber(prog[stage]) or 0) == 0 then
-					pick = { stage = stage, diff = diff.id }
-					break
+				local okStage, stageOk = callMod(Modules.Story, "Unlocked", prog, stage)
+				if okStage and stageOk and (tonumber(prog[stage]) or 0) == 0 then
+					local res = invokeRemote("Story", "start", stage, diff.id)
+					if res and res.ok then
+						setMode("story", 20)
+						return true
+					end
+					lossTimes.story = os.clock()
+					return false
 				end
 			end
 		end
 	end
-	return pick
-end
-
-local function tryStory(data)
-	if isInLossBackoff("story") then
-		return false
-	end
-	local pick = nextStoryStage(data)
-	if not pick then
-		return false
-	end
-	local res = invokeRemote("Story", "start", pick.stage, pick.diff)
-	if res and res.ok then
-		log("story: stage", pick.stage, "difficulty", pick.diff)
-		setMode("story", 20)
-		return true
-	end
-	log("story start refused:", res and res.msg)
-	lossTimes.story = os.clock()
 	return false
 end
 
 local function tryBossRush(data)
-	if isInLossBackoff("rush") then
+	if isInLossBackoff("rush") or not (hasRemote("Rush") and Modules.Rush) then
 		return false
 	end
-	local okRest, rest = pcall(Modules.Rush.RestLeft, data.rushClearAt, serverNow())
-	if not okRest or not tonumber(rest) or tonumber(rest) > 0 then
+	local okRest, rest = callMod(Modules.Rush, "RestLeft", data.rushClearAt, serverNow())
+	if not okRest or (tonumber(rest) or 1) > 0 then
 		return false
 	end
 	local rush = Modules.Rush.Rushes and Modules.Rush.Rushes[1]
 	if not rush then
 		return false
 	end
-	local okRec, recPow = pcall(Modules.Rush.RecPower, rush, 1)
-	if not okRec then
-		return false
-	end
-	if teamPower(data) < (tonumber(recPow) or math.huge) * TIMINGS.PowerMargin then
-		return false
-	end
 	local res = invokeRemote("Rush", "start", rush.id)
 	if res and res.ok then
-		log("boss rush started:", rush.id)
 		setMode("rush", 20)
 		return true
 	end
@@ -819,14 +570,13 @@ local function tryBossRush(data)
 end
 
 local function tryRaid(data)
-	if isInLossBackoff("raid") then
+	if isInLossBackoff("raid") or not (hasRemote("Raid") and Modules.Raid) then
 		return false
 	end
 	local power = teamPower(data)
 	local bestDiff = nil
 	for i, diff in ipairs(Modules.Raid.Diffs or {}) do
-		local rec = tonumber(diff.rec) or math.huge
-		if power >= rec * TIMINGS.PowerMargin then
+		if power >= (tonumber(diff.rec) or math.huge) * TIMINGS.PowerMargin then
 			bestDiff = i
 		end
 	end
@@ -838,16 +588,12 @@ local function tryRaid(data)
 		task.wait(1)
 		local startRes = invokeRemote("Raid", "start")
 		if startRes and startRes.ok then
-			log("raid started:", Modules.Raid.BossKey, "difficulty", bestDiff)
 			setMode("raid", 20)
 			return true
 		end
 		invokeRemote("Raid", "leave")
-		lossTimes.raid = os.clock()
-		return false
 	end
 	lossTimes.raid = os.clock()
-	log("raid create refused:", createRes and createRes.msg)
 	return false
 end
 
@@ -855,24 +601,13 @@ local function runModes(data)
 	if not isIdle() then
 		return
 	end
-	local curData = data
 	if isEnabled("Best Team") then
-		pcall(applyBestTeam, curData)
-		task.wait(1)
-		curData = getData() or curData
+		pcall(applyBestTeam, data)
 	end
-	if isEnabled("World Boss") and tryWorldBoss() then
-		return
-	end
-	if isEnabled("Story") and tryStory(curData) then
-		return
-	end
-	if isEnabled("Boss Rush") and tryBossRush(curData) then
-		return
-	end
-	if isEnabled("Raid") and tryRaid(curData) then
-		return
-	end
+	if isEnabled("World Boss") and tryWorldBoss() then return end
+	if isEnabled("Story") and tryStory(data) then return end
+	if isEnabled("Boss Rush") and tryBossRush(data) then return end
+	if isEnabled("Raid") and tryRaid(data) then return end
 end
 
 pcall(function()
@@ -884,11 +619,6 @@ pcall(function()
 end)
 
 task.spawn(function()
-	pcall(function()
-		if type(setthreadidentity) == "function" then
-			setthreadidentity(8)
-		end
-	end)
 	local vim = game:GetService("VirtualInputManager")
 	while starHub.alive do
 		task.wait(TIMINGS.AntiAfkEvery)
@@ -900,59 +630,27 @@ task.spawn(function()
 	end
 end)
 
-table.insert(starHub.conns, LocalPlayer.OnTeleport:Connect(function(state)
-	if state == Enum.TeleportState.Started and not starHub.queued then
-		starHub.queued = true
-		local src = env.STARHUB_SOURCE or env.APL_SOURCE or 'loadstring(readfile("starhub_apl.lua"))()'
-		pcall(queue_on_teleport, "getgenv().StarHub_Config = getgenv().StarHub_Config\n" .. src)
-	end
-end))
-
-log("started (team power " .. tostring(teamPower(getData() or {})) .. ")")
+log("started (safe auto-skip mode)")
 redeemCodes()
 
 while starHub.alive do
 	local data = getData()
 	if data then
 		pcall(finishTutorial, data)
-		if cooldownReady("settings", 30) then
-			pcall(syncSettings, data)
-		end
-		if isEnabled("Claim Rewards") and cooldownReady("claim", 120) then
-			pcall(claimRewards, getData() or data)
-		end
-		if isEnabled("Summon") and cooldownReady("summon", 20) then
-			pcall(autoSummon, getData() or data)
-		end
-		if isEnabled("Upgrade Heroes") and cooldownReady("heroes", 30) then
-			pcall(upgradeHeroes, getData() or data)
-		end
-		if isEnabled("Pets") and cooldownReady("pets", 60) then
-			pcall(autoPets, getData() or data)
-		end
-		if isEnabled("Gear") and cooldownReady("gear", 120) then
-			pcall(autoGear, getData() or data)
-		end
-		if isEnabled("Guild") and cooldownReady("guild", 300) then
-			pcall(autoGuild, getData() or data)
-		end
-		if isEnabled("Best Team") and isIdle() and cooldownReady("team", TIMINGS.TeamEvery) then
-			pcall(applyBestTeam, getData() or data)
-		end
-		if cooldownReady("modes", TIMINGS.ModeEvery) then
-			pcall(runModes, getData() or data)
-		end
+		if cooldownReady("settings", 30) then pcall(syncSettings, data) end
+		if isEnabled("Claim Rewards") and cooldownReady("claim", 120) then pcall(claimRewards, data) end
+		if isEnabled("Summon") and cooldownReady("summon", 20) then pcall(autoSummon, data) end
+		if isEnabled("Upgrade Heroes") and cooldownReady("heroes", 30) then pcall(upgradeHeroes, data) end
+		if isEnabled("Pets") and cooldownReady("pets", 60) then pcall(autoPets, data) end
+		if isEnabled("Gear") and cooldownReady("gear", 120) then pcall(autoGear, data) end
+		if isEnabled("Guild") and cooldownReady("guild", 300) then pcall(autoGuild, data) end
+		if isEnabled("Best Team") and isIdle() and cooldownReady("team", TIMINGS.TeamEvery) then pcall(applyBestTeam, data) end
+		if cooldownReady("modes", TIMINGS.ModeEvery) then pcall(runModes, data) end
 		if cooldownReady("status", TIMINGS.StatusEvery) then
-			local statusData = getData() or data
-			log(string.format(
-				"mode=%s wave=%s best=%s gems=%s power=%d",
-				modeState.cur,
-				tostring(statusData.wave),
-				tostring(statusData.best),
-				tostring(statusData.gems),
-				teamPower(statusData)
-			))
+			log(string.format("mode=%s gems=%s power=%d", modeState.cur, tostring(data.gems), teamPower(data)))
 		end
+	else
+		skipOnce("Data", "UI.Data unavailable; keeping anti-AFK alive")
 	end
 	task.wait(TIMINGS.LoopDelay)
 end
