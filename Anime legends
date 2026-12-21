@@ -1,4 +1,4 @@
--- STAR HUB | Anime Pixel Legend [APL] Auto-Farm (All-in-One: Lv10+ Limited Summon + Auto Boss)
+-- STAR HUB | Anime Pixel Legend [APL] Auto-Farm (Full Merged Final Edition)
 repeat
 	task.wait()
 until game:IsLoaded()
@@ -34,11 +34,12 @@ local DEFAULT_CONFIG = {
 	},
 
 	Banner = {
-		PreferLimitedBanner = true, -- แบนเนอร์ลับ/จำกัดเวลาดีกว่ามาตรฐาน
+		PreferLimitedBanner = true,
+		AllowFallbackStandard = false, -- เวล 10+ ห้ามเด้งกลับไปมาตรฐาน
 		StandardKey = "standard",
-		LatestKey = nil,            -- ถ้าไม่ระบุ จะใช้ FeaturedNow() จากเกม
+		LatestKey = nil,               -- ใส่ชื่อ/ID แบนเนอร์ใหม่เองได้ถ้าไม่ใช้ FeaturedNow()
 		RollCount = 10,
-		AllowSuperRoll = false,     -- เปิดถ้าอยากลองโหมด super (1,600 gems ในรูป)
+		AllowSuperRoll = false,
 	},
 
 	AutoBoss = {
@@ -92,6 +93,18 @@ end
 local function safeNum(v, fallback)
 	local n = tonumber(v)
 	return (n and n == n) and n or fallback
+end
+
+local function pickTable(data, keys)
+	if type(data) ~= "table" then
+		return nil
+	end
+	for _, k in ipairs(keys) do
+		if type(data[k]) == "table" then
+			return data[k]
+		end
+	end
+	return nil
 end
 
 if env.StarHub and type(env.StarHub.stop) == "function" then
@@ -172,7 +185,9 @@ end
 
 local function safeRequire(names)
 	local inst = findModuleByNames(names)
-	if not inst then return nil end
+	if not inst then
+		return nil
+	end
 	local ok, mod = pcall(require, inst)
 	return (ok and type(mod) == "table") and mod or nil
 end
@@ -214,6 +229,16 @@ local function invokeRemote(name, ...)
 	return (ok and type(res) == "table") and res or nil
 end
 
+local function invokeRemoteMulti(name, argSets)
+	for _, args in ipairs(argSets) do
+		local res = invokeRemote(name, table.unpack(args))
+		if type(res) == "table" and (res.ok == true or res.success == true) then
+			return res
+		end
+	end
+	return nil
+end
+
 local function fireRemote(name, ...)
 	local remote = getRemote(name)
 	if remote and remote:IsA("RemoteEvent") then
@@ -228,8 +253,10 @@ end
 
 local function getPlayerLevel(data)
 	if type(data) == "table" then
-		local lv = data.level or data.lv or data.playerLevel
-		if lv ~= nil then return safeNum(lv, 0) end
+		local lv = data.level or data.lv or data.lvl or data.playerLevel
+		if lv ~= nil then
+			return safeNum(lv, 0)
+		end
 	end
 	local ls = LocalPlayer:FindFirstChild("leaderstats")
 	local lvVal = ls and (ls:FindFirstChild("Level") or ls:FindFirstChild("Lv"))
@@ -259,9 +286,12 @@ local function rawHeroPower(data, uid)
 	if okStats and stats then
 		local okPow, power = callMod(Modules.Meta, "Power", stats)
 		local n = okPow and safeNum(power, nil)
-		if n then return n end
+		if n then
+			return n
+		end
 	end
-	local info = type(data.owned) == "table" and data.owned[uid]
+	local owned = pickTable(data, { "owned", "fighters", "heroes" })
+	local info = owned and owned[uid]
 	if type(info) == "table" then
 		return safeNum(info.power or info.p or info.lv, 0)
 	end
@@ -271,7 +301,8 @@ end
 local function normalizedHeroScore(data, uid)
 	local basePow = rawHeroPower(data, uid)
 	local sc = config.TeamScoring
-	local info = type(data.owned) == "table" and data.owned[uid]
+	local owned = pickTable(data, { "owned", "fighters", "heroes" })
+	local info = owned and owned[uid]
 	local lv = safeNum(type(info) == "table" and (info.lv or info.level or info.l), 1)
 	local stars = safeNum(type(info) == "table" and (info.stars or info.star or info.r), 0)
 	local dupes = safeNum(data.dupes and data.dupes[uid], 0)
@@ -287,9 +318,12 @@ end
 local function teamPower(data)
 	local ok, power = callMod(Modules.Meta, "TeamPower", data)
 	local n = ok and safeNum(power, nil)
-	if n then return n end
+	if n then
+		return n
+	end
 	local total = 0
-	for _, uid in ipairs((type(data) == "table" and data.team) or {}) do
+	local team = pickTable(data, { "team", "squad" }) or {}
+	for _, uid in ipairs(team) do
 		total += rawHeroPower(data, uid)
 	end
 	return total
@@ -316,17 +350,23 @@ if battleRemote and battleRemote:IsA("RemoteEvent") then
 		if event == "storyend" and type(payload) == "table" and payload.win == false then
 			lossTimes.story = os.clock()
 		elseif event == "rushend" and type(payload) == "table" then
-			if payload.result ~= "win" then lossTimes.rush = os.clock() end
+			if payload.result ~= "win" then
+				lossTimes.rush = os.clock()
+			end
 			modeState.expire = os.clock() + 5
 		elseif event == "raidend" then
-			if type(payload) == "table" and payload.win == false then lossTimes.raid = os.clock() end
+			if type(payload) == "table" and payload.win == false then
+				lossTimes.raid = os.clock()
+			end
 			modeState.expire = os.clock() + 5
 		end
 	end))
 end
 
 local function isIdle()
-	if os.clock() < modeState.lock then return false end
+	if os.clock() < modeState.lock then
+		return false
+	end
 	return os.clock() > modeState.expire
 end
 
@@ -337,37 +377,45 @@ end
 
 -- 1) จัดทีมแบบ Normalized Score
 local function applyBestTeam(data)
-	if not hasRemote("SetTeam") or type(data.owned) ~= "table" then
+	local owned = pickTable(data, { "owned", "fighters", "heroes" })
+	if not hasRemote("SetTeam") or not owned then
 		skipOnce("SetTeam", "remote or owned missing")
 		return
 	end
 	local candidates = {}
-	for uid in pairs(data.owned) do
+	for uid in pairs(owned) do
 		table.insert(candidates, {
 			uid = uid,
 			norm = normalizedHeroScore(data, uid),
 			raw = rawHeroPower(data, uid),
 		})
 	end
-	if #candidates == 0 then return end
+	if #candidates == 0 then
+		return
+	end
 	table.sort(candidates, function(a, b)
-		if a.norm ~= b.norm then return a.norm > b.norm end
+		if a.norm ~= b.norm then
+			return a.norm > b.norm
+		end
 		return a.raw > b.raw
 	end)
 
+	local cur = pickTable(data, { "team", "squad" }) or {}
 	local teamSize = safeNum(Modules.Defs and Modules.Defs.TeamSize, nil)
-		or (type(data.team) == "table" and #data.team > 0 and #data.team)
+		or (#cur > 0 and #cur)
 		or 4
 	local bestTeam = {}
 	for i = 1, math.min(teamSize, #candidates) do
 		bestTeam[i] = candidates[i].uid
 	end
 
-	local cur = data.team or {}
 	local same = (#bestTeam == #cur)
 	if same then
 		for i, uid in ipairs(bestTeam) do
-			if cur[i] ~= uid then same = false break end
+			if cur[i] ~= uid then
+				same = false
+				break
+			end
 		end
 	end
 	if not same then
@@ -376,15 +424,20 @@ local function applyBestTeam(data)
 	end
 end
 
--- 2) สุ่มตัว: เวลผู้เล่น >= 10 ค่อยเริ่มสุ่ม และเลือกแบนเนอร์ลับ/ล่าสุดก่อนมาตรฐาน
-local function pickBanner()
+-- 2) สุ่มตัว: < 10 มาตรฐาน | >= 10 ล็อกแบนเนอร์ใหม่/จำกัดเวลา (ไม่เด้งกลับมาตรฐาน)
+local function pickBanner(data)
 	local bCfg = config.Banner
+	local lv = getPlayerLevel(data)
+	local minLv = safeNum(config.MinPlayerLevelToSummon, 10)
 	local _, featured = callMod(Modules.Banner, "FeaturedNow")
 	local _, tierId = callMod(Modules.Banner, "TierId")
-	if bCfg.PreferLimitedBanner then
-		return bCfg.LatestKey or featured or "limited", tierId
+
+	if lv < minLv then
+		return bCfg.StandardKey or "standard", nil, "standard"
 	end
-	return bCfg.StandardKey or "standard", nil
+
+	local latest = bCfg.LatestKey or featured or "limited"
+	return latest, tierId, "limited"
 end
 
 local function autoSummon(data)
@@ -392,38 +445,120 @@ local function autoSummon(data)
 		skipOnce("Roll", "remote missing")
 		return
 	end
+
+	local bCfg = config.Banner
 	local lv = getPlayerLevel(data)
 	local minLv = safeNum(config.MinPlayerLevelToSummon, 10)
-	if lv < minLv then
-		skipOnce("SummonLv", "player level < " .. tostring(minLv))
+	local count = safeNum(bCfg.RollCount, 10)
+	local mode = bCfg.AllowSuperRoll and "super" or nil
+	local gems = safeNum(data.gems, 0)
+	local reserve = safeNum(config.GemReserve, 0)
+
+	local bannerId, tierId, kind = pickBanner(data)
+	local _, costVal = callMod(Modules.Defs, "SummonCost", data, count, mode, tierId)
+	local defaultCost = (mode == "super") and 1600 or (count == 10 and 10000 or 1000)
+	local cost = safeNum(costVal, defaultCost)
+
+	if (gems - reserve) < cost then
+		dbg("summon skip (gems):", gems, "need:", cost, "lv:", lv, "banner:", tostring(bannerId))
 		return
 	end
 
-	local gems = safeNum(data.gems, 0)
-	local reserve = safeNum(config.GemReserve, 0)
-	local count = safeNum(config.Banner.RollCount, 10)
-	local bannerId, tierId = pickBanner()
-	local mode = config.Banner.AllowSuperRoll and "super" or nil
-
-	local _, costVal = callMod(Modules.Defs, "SummonCost", data, count, mode, tierId)
-	local cost = safeNum(costVal, config.Banner.AllowSuperRoll and 1600 or 10000)
-	if (gems - reserve) < cost then return end
-
 	local res = invokeRemote("Roll", count, mode, nil, bannerId, tierId)
-		or invokeRemote("Roll", count, nil, nil, bCfg.StandardKey or "standard", nil)
-	if res and res.ok then
-		log("roll ->", tostring(bannerId), "x" .. tostring(count))
+	local ok = type(res) == "table" and (res.ok == true or res.success == true)
+	if ok then
+		log("roll ->", kind, tostring(bannerId), "x" .. tostring(count))
+		return
+	end
+
+	if (lv < minLv) or (bCfg.AllowFallbackStandard == true) then
+		local stdKey = bCfg.StandardKey or "standard"
+		local stdRes = invokeRemote("Roll", count, nil, nil, stdKey, nil)
+		if type(stdRes) == "table" and (stdRes.ok == true or stdRes.success == true) then
+			log("roll -> standard", "x" .. tostring(count))
+			return
+		end
+	end
+
+	dbg("roll failed", kind, tostring(bannerId), "lv:", lv, res and res.msg or "nil")
+end
+
+-- 3) ฟักไข่ + ใส่สัตว์เลี้ยงดีสุด + ขายตัวซ้ำ
+local function autoPets(data)
+	if not hasRemote("Pet") or type(data) ~= "table" then
+		skipOnce("Pets", "Pet remote or data missing")
+		return
+	end
+
+	local kinds = { "pet", "beast" }
+	if Modules.Pets and type(Modules.Pets.EggKind) == "table" then
+		kinds = {}
+		for k in pairs(Modules.Pets.EggKind) do
+			table.insert(kinds, k)
+		end
+	end
+
+	for _, kind in ipairs(kinds) do
+		local okEggs, eggs = callMod(Modules.Pets, "Eggs", data, kind)
+		local okRoom, room = callMod(Modules.Pets, "Room", data)
+		local count = (okEggs and safeNum(eggs, 0)) or safeNum(data.eggs, 0)
+		local freeRoom = (okRoom and safeNum(room, 10)) or 10
+		local hatchCount = math.clamp(math.min(count > 0 and count or 1, freeRoom), 1, 10)
+
+		if count > 0 and freeRoom > 0 then
+			local mode = (kind == "beast") and "beast" or "hatch"
+			local res = invokeRemoteMulti("Pet", {
+				{ mode, hatchCount },
+				{ { action = mode, count = hatchCount } },
+				{ "hatch" },
+			})
+			if res then
+				log("pet hatch ok:", mode, hatchCount)
+				task.wait(0.8)
+			end
+		end
+	end
+
+	local bag = pickTable(data, { "petBag", "pets", "petInventory" })
+	if type(bag) == "table" then
+		local bestId, bestScore = nil, -1
+		for pid, pet in pairs(bag) do
+			if type(pet) == "table" then
+				local score = safeNum(pet.rarity or pet.r, 0) * 1000
+					+ safeNum(pet.st or pet.stars, 0) * 100
+					+ (pet.sh and 50 or 0)
+				if score > bestScore then
+					bestScore = score
+					bestId = pid
+				end
+			end
+		end
+		if bestId and bestId ~= data.petId then
+			invokeRemoteMulti("Pet", {
+				{ "equip", bestId },
+				{ { action = "equip", id = bestId } },
+			})
+		end
+	end
+
+	if config.SellSparePets then
+		local okEx, extras = callMod(Modules.Pets, "Extras", data)
+		if okEx and type(extras) == "table" and #extras > 0 then
+			invokeRemote("Pet", "extras", extras)
+		end
 	end
 end
 
--- 3) เกียร์ที่ดีที่สุด + ย่อย
+-- 4) เกียร์ที่ดีที่สุด + ย่อย
 local GEAR_RANK_SCORE = {
 	C = 100, B = 200, A = 300, S = 400, SS = 500, SSS = 600, UR = 700, MYTHIC = 800,
 	Common = 100, Rare = 200, Epic = 300, Legendary = 400, Mythic = 800,
 }
 
 local function gearScore(g)
-	if type(g) ~= "table" then return -1 end
+	if type(g) ~= "table" then
+		return -1
+	end
 	local r = g.rank or g.rarity or g.r
 	local rankScore = (type(r) == "string" and GEAR_RANK_SCORE[r]) or (safeNum(r, 0) * 100)
 	local stat = safeNum(g.stat or g.power or g.pct or g.val or g.l, 0)
@@ -432,27 +567,37 @@ local function gearScore(g)
 end
 
 local function autoGearBest(data)
-	if not hasRemote("Gear") or type(data.gear) ~= "table" then return end
-	local team = (type(data.team) == "table" and data.team) or {}
+	if not hasRemote("Gear") or type(data) ~= "table" then
+		skipOnce("GearBest", "Gear remote or data missing")
+		return
+	end
+	local gearBag = pickTable(data, { "gear", "gears", "gearBag", "gearInventory" })
+	if type(gearBag) ~= "table" then
+		skipOnce("GearBag", "gear table not found in data")
+		return
+	end
+
+	local team = pickTable(data, { "team", "squad" }) or {}
+	local equipMap = pickTable(data, { "equip", "equippedGear", "gearEquip" }) or {}
 	local slotCount = safeNum(Modules.Meta and Modules.Meta.GearSlots, 2)
-	local equipMap = (type(data.equip) == "table" and data.equip) or {}
 	local usedBy = {}
 	for heroUid, slots in pairs(equipMap) do
 		if type(slots) == "table" then
 			for _, gid in ipairs(slots) do
-				if gid and gid ~= "" then usedBy[gid] = heroUid end
+				if gid and gid ~= "" then
+					usedBy[gid] = heroUid
+				end
 			end
 		end
 	end
 
 	for _, heroUid in ipairs(team) do
-		local curSlots = equipMap[heroUid]
-		if type(curSlots) ~= "table" then curSlots = {} end
+		local curSlots = (type(equipMap[heroUid]) == "table" and equipMap[heroUid]) or {}
 		for slot = 1, slotCount do
 			local curGid = curSlots[slot]
-			local curScore = (curGid and data.gear[curGid]) and gearScore(data.gear[curGid]) or -1
+			local curScore = (curGid and gearBag[curGid]) and gearScore(gearBag[curGid]) or -1
 			local bestGid, bestScore = nil, curScore
-			for gid, g in pairs(data.gear) do
+			for gid, g in pairs(gearBag) do
 				local owner = usedBy[gid]
 				if owner == nil or owner == heroUid then
 					local sc = gearScore(g)
@@ -463,12 +608,19 @@ local function autoGearBest(data)
 				end
 			end
 			if bestGid and bestGid ~= curGid then
-				local res = invokeRemote("Gear", "equip", heroUid, slot, bestGid)
-				if res and res.ok then
-					if curGid and usedBy[curGid] == heroUid then usedBy[curGid] = nil end
+				local res = invokeRemoteMulti("Gear", {
+					{ "equip", heroUid, slot, bestGid },
+					{ "equip", bestGid, heroUid, slot },
+					{ { action = "equip", hero = heroUid, slot = slot, id = bestGid } },
+				})
+				if res then
+					if curGid and usedBy[curGid] == heroUid then
+						usedBy[curGid] = nil
+					end
 					usedBy[bestGid] = heroUid
 					curSlots[slot] = bestGid
 					equipMap[heroUid] = curSlots
+					log("gear equip ok ->", heroUid, slot, bestGid)
 				end
 				task.wait(0.2)
 			end
@@ -478,7 +630,7 @@ local function autoGearBest(data)
 	local maxRank = GEAR_RANK_SCORE[config.SalvageGear]
 	if maxRank and maxRank > 0 then
 		local toSalvage = {}
-		for gid, g in pairs(data.gear) do
+		for gid, g in pairs(gearBag) do
 			if not usedBy[gid] and gearScore(g) <= maxRank then
 				table.insert(toSalvage, gid)
 			end
@@ -489,16 +641,22 @@ local function autoGearBest(data)
 	end
 end
 
--- 4) ตราสัญลักษณ์ (Crest)
+-- 5) ตราสัญลักษณ์ (Crest)
 local function autoCrestsSmart(data)
-	if not hasRemote("Crest") then return end
-	local bag = data.crests or data.crestBag or data.crestInventory
-	local team = (type(data.team) == "table" and data.team) or {}
-	local eqMap = (type(data.crestEquip) == "table" and data.crestEquip) or {}
+	if not hasRemote("Crest") or type(data) ~= "table" then
+		skipOnce("CrestSmart", "Crest remote or data missing")
+		return
+	end
+	local bag = pickTable(data, { "crests", "crestBag", "crestInventory" })
+	local team = pickTable(data, { "team", "squad" }) or {}
+	local eqMap = pickTable(data, { "crestEquip", "equippedCrests", "crestsEquipped" }) or {}
+
 	if type(bag) == "table" then
 		local used = {}
 		for _, cid in pairs(eqMap) do
-			if cid and cid ~= "" then used[cid] = true end
+			if cid and cid ~= "" then
+				used[cid] = true
+			end
 		end
 		for _, heroUid in ipairs(team) do
 			local curCid = eqMap[heroUid]
@@ -506,15 +664,25 @@ local function autoCrestsSmart(data)
 			for cid, c in pairs(bag) do
 				if not used[cid] or cid == curCid then
 					local sc = gearScore(c)
-					if sc > bestScore then bestScore = sc bestCid = cid end
+					if sc > bestScore then
+						bestScore = sc
+						bestCid = cid
+					end
 				end
 			end
 			if bestCid and bestCid ~= curCid then
-				local res = invokeRemote("Crest", "equip", heroUid, bestCid) or invokeRemote("Crest", "equip", bestCid)
-				if res and res.ok then
-					if curCid then used[curCid] = nil end
+				local res = invokeRemoteMulti("Crest", {
+					{ "equip", heroUid, bestCid },
+					{ "equip", bestCid },
+					{ { action = "equip", hero = heroUid, id = bestCid } },
+				})
+				if res then
+					if curCid then
+						used[curCid] = nil
+					end
 					used[bestCid] = true
 					eqMap[heroUid] = bestCid
+					log("crest equip ok ->", heroUid, bestCid)
 				end
 				task.wait(0.2)
 			end
@@ -522,7 +690,7 @@ local function autoCrestsSmart(data)
 	end
 end
 
--- 5) รับรางวัลรวม + PIXELMAS
+-- 6) รับรางวัลรวม + PIXELMAS
 local function claimAllRewardsSmart(data)
 	if hasRemote("Claim") then
 		for _, mode in ipairs({ "all", "daily", "quest", "quests", "milestone", "milestones", "bonus", "offline", "group" }) do
@@ -535,7 +703,7 @@ local function claimAllRewardsSmart(data)
 	end
 end
 
--- 6) อัปเกรดฮีโร่ / สัตว์เลี้ยง / กิลด์
+-- 7) อัปเกรดฮีโร่ / กิลด์
 local function upgradeHeroes(data)
 	if hasRemote("Level") then
 		for uid, count in pairs(data.dupes or {}) do
@@ -546,7 +714,8 @@ local function upgradeHeroes(data)
 		end
 	end
 	if hasRemote("Evolve") and Modules.Defs then
-		for uid in pairs(data.owned or {}) do
+		local owned = pickTable(data, { "owned", "fighters", "heroes" }) or {}
+		for uid in pairs(owned) do
 			if not (data.evo and data.evo[uid]) then
 				local ok, canAwaken = callMod(Modules.Defs, "CanAwaken", data, uid)
 				if ok and canAwaken then
@@ -558,24 +727,18 @@ local function upgradeHeroes(data)
 	end
 end
 
-local function autoPets(data)
-	if not hasRemote("Pet") or not Modules.Pets or not config.SellSparePets then return end
-	local okEx, extras = callMod(Modules.Pets, "Extras", data)
-	if okEx and type(extras) == "table" and #extras > 0 then
-		invokeRemote("Pet", "extras", extras)
-	end
-end
-
 local function autoGuild(data)
 	if hasRemote("Guild") and type(data.guild) == "string" and data.guild ~= "" then
 		invokeRemote("Guild", "claim")
 	end
 end
 
--- 7) บอสอัตโนมัติ (WorldBoss -> Rush -> Raid) + Story fallback
+-- 8) บอสอัตโนมัติ (WorldBoss -> Rush -> Raid) + Story fallback
 local cachedWorldBoss = nil
 local function tryAutoBoss(data)
-	if not isIdle() then return false end
+	if not isIdle() then
+		return false
+	end
 
 	for _, bossType in ipairs(config.AutoBoss.Priority or {}) do
 		if bossType == "WorldBoss" and isEnabled("World Boss") and hasRemote("WorldBoss") then
@@ -611,7 +774,9 @@ local function tryAutoBoss(data)
 			local power = teamPower(data)
 			local bestDiff = nil
 			for i, diff in ipairs(Modules.Raid.Diffs or {}) do
-				if power >= safeNum(diff.rec, math.huge) * TIMINGS.PowerMargin then bestDiff = i end
+				if power >= safeNum(diff.rec, math.huge) * TIMINGS.PowerMargin then
+					bestDiff = i
+				end
 			end
 			if bestDiff then
 				local createRes = invokeRemote("Raid", "create", bestDiff, Modules.Raid.BossKey)
@@ -655,7 +820,9 @@ end
 -- Anti-AFK
 pcall(function()
 	if type(getconnections) == "function" then
-		for _, conn in ipairs(getconnections(LocalPlayer.Idled)) do conn:Disable() end
+		for _, conn in ipairs(getconnections(LocalPlayer.Idled)) do
+			conn:Disable()
+		end
 	end
 end)
 
@@ -671,7 +838,7 @@ task.spawn(function()
 	end
 end)
 
-log("started (Lv10+ limited summon + auto-boss + normalized team)")
+log("started (full merged final edition)")
 
 while starHub.alive do
 	local data = getData()
