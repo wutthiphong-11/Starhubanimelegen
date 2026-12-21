@@ -1,4 +1,4 @@
--- STAR HUB | Anime Pixel Legend [APL] Auto-Farm (Full Merged + PWR Base Edition)
+-- STAR HUB | Anime Pixel Legend [APL] Auto-Farm (Full Merged Final Edition)
 repeat
 	task.wait()
 until game:IsLoaded()
@@ -20,6 +20,7 @@ local DEFAULT_CONFIG = {
 		["Claim Rewards"] = true,
 	},
 	MinPlayerLevelToSummon = 10,
+	MinGemsForHighLevelSummon = 30000, -- เวล 10+ ต้องมีเพชรขั้นต่ำ 30,000 ถึงจะสุ่มได้
 	GemReserve = 0,
 	SalvageGear = "Common",
 	SellSparePets = true,
@@ -281,28 +282,7 @@ local function serverNow()
 	return (ok and now) or os.time()
 end
 
--- อ่านค่า PWR จริงของตัวละครก่อน (แก้เคสเลเวล/ดาว/HP/ATK เท่ากันแต่ PWR ต่างกัน)
-local function extractHeroPwr(info)
-	if type(info) ~= "table" then
-		return nil
-	end
-	local raw = info.pwr or info.PWR or info.power or info.bp or info.rating or info.score
-	local n = safeNum(raw, nil)
-	if n and n > 0 then
-		return n
-	end
-	return nil
-end
-
 local function rawHeroPower(data, uid)
-	local owned = pickTable(data, { "owned", "fighters", "heroes" })
-	local info = owned and owned[uid]
-
-	local directPwr = extractHeroPwr(info)
-	if directPwr then
-		return directPwr
-	end
-
 	local okStats, stats = callMod(Modules.Meta, "FighterStats", data, uid)
 	if okStats and stats then
 		local okPow, power = callMod(Modules.Meta, "Power", stats)
@@ -311,9 +291,10 @@ local function rawHeroPower(data, uid)
 			return n
 		end
 	end
-
+	local owned = pickTable(data, { "owned", "fighters", "heroes" })
+	local info = owned and owned[uid]
 	if type(info) == "table" then
-		return safeNum(info.p or info.atk or info.lv, 0)
+		return safeNum(info.power or info.p or info.lv, 0)
 	end
 	return 0
 end
@@ -323,24 +304,16 @@ local function normalizedHeroScore(data, uid)
 	local sc = config.TeamScoring
 	local owned = pickTable(data, { "owned", "fighters", "heroes" })
 	local info = owned and owned[uid]
-
 	local lv = safeNum(type(info) == "table" and (info.lv or info.level or info.l), 1)
 	local stars = safeNum(type(info) == "table" and (info.stars or info.star or info.r), 0)
-	local plus = safeNum(type(info) == "table" and (info.plus or info.grade or info.awaken), 0)
 	local dupes = safeNum(data.dupes and data.dupes[uid], 0)
 	local isEvo = (data.evo and data.evo[uid]) and 1 or 0
 
 	if not sc.NormalizeLevel then
 		return basePow
 	end
-
-	local ratio = math.clamp(sc.BaseLevel / math.max(1, lv), 0.5, 4)
-	local bonus = (stars * (sc.StarWeight * 0.1))
-		+ (plus * 120)
-		+ (isEvo * (sc.EvoWeight * 0.25))
-		+ (dupes * (sc.DupeWeight * 0.1))
-
-	return (basePow * ratio) + bonus
+	local ratio = math.clamp(sc.BaseLevel / math.max(1, lv), 0.25, 8)
+	return (basePow * ratio) + (stars * sc.StarWeight) + (isEvo * sc.EvoWeight) + (dupes * sc.DupeWeight)
 end
 
 local function teamPower(data)
@@ -403,7 +376,7 @@ local function isInLossBackoff(mode)
 	return t and ((os.clock() - t) < TIMINGS.LossBackoff) or false
 end
 
--- 1) จัดทีมแบบ Normalized Score + PWR Base
+-- 1) จัดทีมแบบ Normalized Score
 local function applyBestTeam(data)
 	local owned = pickTable(data, { "owned", "fighters", "heroes" })
 	if not hasRemote("SetTeam") or not owned then
@@ -422,10 +395,10 @@ local function applyBestTeam(data)
 		return
 	end
 	table.sort(candidates, function(a, b)
-		if a.raw ~= b.raw then
-			return a.raw > b.raw
+		if a.norm ~= b.norm then
+			return a.norm > b.norm
 		end
-		return a.norm > b.norm
+		return a.raw > b.raw
 	end)
 
 	local cur = pickTable(data, { "team", "squad" }) or {}
@@ -448,7 +421,7 @@ local function applyBestTeam(data)
 	end
 	if not same then
 		fireRemote("SetTeam", bestTeam)
-		log("team (pwr+norm) ->", table.concat(bestTeam, ", "))
+		log("team (normalized) ->", table.concat(bestTeam, ", "))
 	end
 end
 
@@ -477,17 +450,24 @@ local function autoSummon(data)
 	local bCfg = config.Banner
 	local lv = getPlayerLevel(data)
 	local minLv = safeNum(config.MinPlayerLevelToSummon, 10)
+	local minGemsHighLv = math.max(30000, safeNum(config.MinGemsForHighLevelSummon, 30000))
 	local count = safeNum(bCfg.RollCount, 10)
 	local mode = bCfg.AllowSuperRoll and "super" or nil
 	local gems = safeNum(data.gems, 0)
 	local reserve = safeNum(config.GemReserve, 0)
+
+	if lv >= minLv and gems < minGemsHighLv then
+		dbg("summon skip (lv>=10 min gems):", gems, "need:", minGemsHighLv, "lv:", lv)
+		return
+	end
 
 	local bannerId, tierId, kind = pickBanner(data)
 	local _, costVal = callMod(Modules.Defs, "SummonCost", data, count, mode, tierId)
 	local defaultCost = (mode == "super") and 1600 or (count == 10 and 10000 or 1000)
 	local cost = safeNum(costVal, defaultCost)
 
-	if (gems - reserve) < cost then
+	local effectiveReserve = (lv >= minLv) and math.max(reserve, minGemsHighLv) or reserve
+	if (gems - effectiveReserve) < 0 or (gems - reserve) < cost then
 		dbg("summon skip (gems):", gems, "need:", cost, "lv:", lv, "banner:", tostring(bannerId))
 		return
 	end
@@ -499,7 +479,14 @@ local function autoSummon(data)
 		return
 	end
 
-	if (lv < minLv) or (bCfg.AllowFallbackStandard == true) then
+	if lv < minLv then
+		local stdKey = bCfg.StandardKey or "standard"
+		local stdRes = invokeRemote("Roll", count, nil, nil, stdKey, nil)
+		if type(stdRes) == "table" and (stdRes.ok == true or stdRes.success == true) then
+			log("roll -> standard", "x" .. tostring(count))
+			return
+		end
+	elseif bCfg.AllowFallbackStandard == true and gems >= minGemsHighLv then
 		local stdKey = bCfg.StandardKey or "standard"
 		local stdRes = invokeRemote("Roll", count, nil, nil, stdKey, nil)
 		if type(stdRes) == "table" and (stdRes.ok == true or stdRes.success == true) then
@@ -866,7 +853,7 @@ task.spawn(function()
 	end
 end)
 
-log("started (full merged + PWR base edition)")
+log("started (full merged final edition)")
 
 while starHub.alive do
 	local data = getData()
