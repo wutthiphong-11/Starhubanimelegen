@@ -1,10 +1,11 @@
--- Anime Pixel Legend [APL] auto-farm script (cleaned & hardened)
+-- Anime Pixel Legend [APL] combined client-unlock + auto-farm script
 
 repeat
 	task.wait()
 until game:IsLoaded()
 
 local DEFAULT_CONFIG = {
+	EnableClientUnlock = true,
 	Todo = {
 		["Summon"] = true,
 		["Best Team"] = true,
@@ -146,6 +147,106 @@ if not (Modules.UI and Modules.Defs and Modules.Meta) then
 	return
 end
 
+-- =========================================================
+-- Client Unlock Section (adapted from unlock_2.lua)
+-- =========================================================
+local function installClientUnlock()
+	if not config.EnableClientUnlock then
+		return
+	end
+	if env.__APL_UNLOCK_INSTALLED then
+		return
+	end
+	env.__APL_UNLOCK_INSTALLED = true
+
+	local netMod = safeRequire(clientFolder:FindFirstChild("Net"))
+	local gamepassMod = safeRequire(sharedFolder:FindFirstChild("Gamepass") or clientFolder:FindFirstChild("Gamepass"))
+	local clockMod = safeRequire(clientFolder:FindFirstChild("Clock") or sharedFolder:FindFirstChild("Clock"))
+
+	local crestQueue = {}
+	local crestBusy = false
+	local updatingSpeed = false
+
+	local function runAsClient(fn, ...)
+		return withIdentity(2, fn, ...)
+	end
+
+	local function processCrestQueue()
+		if crestBusy then
+			return
+		end
+		crestBusy = true
+		task.spawn(function()
+			local okLoop, errLoop = pcall(function()
+				while #crestQueue > 0 and apl.alive do
+					local item = table.remove(crestQueue, 1)
+					if type(item) == "table" and netMod and type(netMod.Func) == "function" then
+						local remoteName = item.remote or "Crest"
+						local okFn, fn = runAsClient(netMod.Func, remoteName)
+						if okFn and fn and type(fn.InvokeServer) == "function" then
+							pcall(fn.InvokeServer, fn, item.arg1, item.arg2)
+						end
+					end
+					task.wait(0.25)
+				end
+			end)
+			if not okLoop then
+				warn("[APL][Unlock] crest queue error:", errLoop)
+			end
+			crestBusy = false
+		end)
+	end
+
+	env.APL_QueueCrest = function(arg1, arg2, remoteName)
+		table.insert(crestQueue, { arg1 = arg1, arg2 = arg2, remote = remoteName })
+		processCrestQueue()
+	end
+
+	if Modules.UI and type(Modules.UI.OnData) == "function" then
+		local origOnData = Modules.UI.OnData
+		Modules.UI.OnData = function(payload, ...)
+			local ok, res = pcall(origOnData, payload, ...)
+			if not updatingSpeed and type(payload) == "table" then
+				updatingSpeed = true
+				pcall(function()
+					if type(Modules.UI.ShowSpeed) == "function" then
+						runAsClient(Modules.UI.ShowSpeed, payload)
+					end
+				end)
+				updatingSpeed = false
+			end
+			if ok then
+				return res
+			end
+			error(res)
+		end
+	end
+
+	if gamepassMod and type(gamepassMod.HasPass) == "function" then
+		local origHasPass = gamepassMod.HasPass
+		gamepassMod.HasPass = function(playerOrData, passId, ...)
+			if playerOrData == LocalPlayer or type(playerOrData) == "table" then
+				return true
+			end
+			return origHasPass(playerOrData, passId, ...)
+		end
+	end
+
+	if clockMod and type(clockMod.Set) == "function" then
+		local origSetClock = clockMod.Set
+		clockMod.Set = function(value, ...)
+			return origSetClock(value, ...)
+		end
+	end
+
+	log("client unlock hooks installed")
+end
+
+pcall(installClientUnlock)
+
+-- =========================================================
+-- Auto-Farm Helpers
+-- =========================================================
 local function getData()
 	if type(Modules.UI.Data) ~= "function" then
 		return nil
