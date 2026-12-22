@@ -1,4 +1,4 @@
--- STAR HUB | Anime Pixel Legend [APL] Auto-Farm (Full Merged Final Edition - Summon Rule Fix)
+-- STAR HUB | Anime Pixel Legend [APL] Auto-Farm (Full Merged Final Edition - Dump TeamSave Fix)
 repeat
 	task.wait()
 until game:IsLoaded()
@@ -20,11 +20,11 @@ local DEFAULT_CONFIG = {
 		["Claim Rewards"] = true,
 	},
 	MinPlayerLevelToSummon = 10,
-	SummonAtLevelOne = true,            -- สุ่มได้เฉพาะเวล 1 หรือเวล >= 10
-	AllowLowLevelSummon = false,        -- ปิดเวล 2-9 ไม่ให้สุ่ม
-	MinGemsForLevelOneSummon = 0,       -- เกณฑ์เพชรเวล 1
+	SummonAtLevelOne = true,
+	AllowLowLevelSummon = false,
+	MinGemsForLevelOneSummon = 0,
 	MinGemsForLowLevelSummon = 0,
-	MinGemsForHighLevelSummon = 30000,  -- เวล 10+ ต้องมีเพชรไม่ต่ำกว่า 30,000
+	MinGemsForHighLevelSummon = 30000,
 	GemReserve = 0,
 	SalvageGear = "Common",
 	SellSparePets = true,
@@ -34,22 +34,23 @@ local DEFAULT_CONFIG = {
 		NormalizeLevel = true,
 		PreferHigherStarsOnEqualLevel = true,
 		CompareToMainAtEqualLevel = true,
-		StrictStarPriority = true,        -- ดาว/Evo สูงกว่าชนะตัวดาวต่ำกว่าเสมอ
-		MinStarsForTeam = 0,              -- ตั้งเป็น 4 หรือ 5 ได้ถ้าไม่อยากให้ตัว 3 ดาวลงทีม
-		StarUpgradeMargin = 1.0,          -- 1.0 = แค่สมมติเวลเท่ากันแล้วสูงกว่าก็เปลี่ยน
+		StrictStarPriority = true,
+		MinStarsForTeam = 0,
+		StarUpgradeMargin = 1.0,
 		BaseLevel = 50,
 		LevelScaleExponent = 0.75,
 		SameTierPowerTolerance = 0.18,
 		StarWeight = 4500,
 		EvoWeight = 6500,
 		DupeWeight = 600,
+		TeamRetryBackoff = 15,
 	},
 
 	Banner = {
 		PreferLimitedBanner = true,
-		AllowFallbackStandard = false, -- เวล 10+ ห้ามเด้งกลับไปมาตรฐาน
+		AllowFallbackStandard = false,
 		StandardKey = "standard",
-		LatestKey = nil,               -- ใส่ชื่อ/ID แบนเนอร์ใหม่เองได้ถ้าไม่ใช้ FeaturedNow()
+		LatestKey = nil,
 		RollCount = 10,
 		AllowSuperRoll = false,
 	},
@@ -65,7 +66,7 @@ local DEFAULT_CONFIG = {
 
 local TIMINGS = {
 	LoopDelay = 3,
-	TeamEvery = 60,
+	TeamEvery = 25,
 	ModeEvery = 12,
 	PowerMargin = 1,
 	LossBackoff = 600,
@@ -304,6 +305,10 @@ local function getHeroMeta(data, uid)
 		info.stars or info.star or info.r or info.rarity or info.rank or info.tier,
 		0
 	)
+	if stars == 0 and Modules.Defs then
+		local _, defStars = callMod(Modules.Defs, "Stars", info.id or info.key or uid)
+		stars = safeNum(defStars, 0)
+	end
 	local dupes = safeNum(
 		(type(data.dupes) == "table" and data.dupes[uid]) or info.dupes or info.dupe or info.c,
 		0
@@ -399,7 +404,7 @@ local function isInLossBackoff(mode)
 	return t and ((os.clock() - t) < TIMINGS.LossBackoff) or false
 end
 
--- 1) จัดทีมแบบ Strict Star-First + รองรับการเรียก SetTeam หลายรูปแบบ + กันสแปมเมื่อไม่สำเร็จ
+-- 1) จัดทีมแบบ Strict Star-First + ใช้ SetTeam / TeamSlot / TeamSave ตาม Remote dump
 local teamSetState = {
 	lastPayload = nil,
 	lastAttempt = 0,
@@ -417,51 +422,44 @@ local function teamSignature(list)
 	return table.concat(parts, "|")
 end
 
-local function trySetTeamRemote(teamList, slotIndex, uid)
-	local remote = getRemote("SetTeam")
-	if not remote then
-		return false
+local function pushTeamToServer(bestTeam, cur)
+	local setTeam = getRemote("SetTeam")
+	local teamSlot = getRemote("TeamSlot")
+	local teamSave = getRemote("TeamSave")
+	local didSend = false
+
+	if setTeam and setTeam:IsA("RemoteEvent") then
+		pcall(setTeam.FireServer, setTeam, bestTeam)
+		pcall(setTeam.FireServer, setTeam, 1, bestTeam)
+		didSend = true
 	end
 
-	if remote:IsA("RemoteEvent") then
-		if pcall(remote.FireServer, remote, teamList) then
-			return true
+	if teamSlot and teamSlot:IsA("RemoteEvent") then
+		for slot, uid in ipairs(bestTeam) do
+			if cur[slot] ~= uid then
+				pcall(teamSlot.FireServer, teamSlot, slot, uid)
+				pcall(teamSlot.FireServer, teamSlot, uid, slot)
+				pcall(teamSlot.FireServer, teamSlot, 1, slot, uid)
+				task.wait(0.12)
+				didSend = true
+			end
 		end
-		if slotIndex and uid ~= nil then
-			return pcall(remote.FireServer, remote, slotIndex, uid)
-		end
-		return false
 	end
 
-	if remote:IsA("RemoteFunction") then
-		local ok, res = pcall(remote.InvokeServer, remote, teamList)
-		if ok then
-			if type(res) == "table" then
-				return (res.ok == true or res.success == true or res.msg == nil)
-			end
-			if res ~= false then
-				return true
-			end
-		end
-		if slotIndex and uid ~= nil then
-			local ok2, res2 = pcall(remote.InvokeServer, remote, slotIndex, uid)
-			if ok2 then
-				if type(res2) == "table" then
-					return (res2.ok == true or res2.success == true or res2.msg == nil)
-				end
-				return res2 ~= false
-			end
-		end
-		return false
+	if teamSave and teamSave:IsA("RemoteEvent") and didSend then
+		task.wait(0.15)
+		pcall(teamSave.FireServer, teamSave, bestTeam)
+		pcall(teamSave.FireServer, teamSave, 1)
+		pcall(teamSave.FireServer, teamSave)
 	end
 
-	return false
+	return didSend
 end
 
 local function applyBestTeam(data)
 	local owned = pickTable(data, { "owned", "fighters", "heroes" })
-	if not hasRemote("SetTeam") or not owned then
-		skipOnce("SetTeam", "remote or owned missing")
+	if not owned then
+		skipOnce("OwnedTeam", "owned table missing")
 		return
 	end
 
@@ -557,34 +555,19 @@ local function applyBestTeam(data)
 		return
 	end
 
-	if teamSetState.lastPayload == bestSig and (os.clock() - teamSetState.lastAttempt) < 25 then
+	if teamSetState.lastPayload == bestSig and (os.clock() - teamSetState.lastAttempt) < 12 then
 		return
 	end
 
 	teamSetState.lastPayload = bestSig
 	teamSetState.lastAttempt = os.clock()
 
-	if trySetTeamRemote(bestTeam, nil, nil) then
-		log("team set ok ->", table.concat(bestTeam, ", "))
-		return
-	end
-
-	local swapped = false
-	for i = 1, math.min(#bestTeam, math.max(#cur, 1)) do
-		if cur[i] ~= bestTeam[i] then
-			local trial = table.clone(cur)
-			trial[i] = bestTeam[i]
-			if trySetTeamRemote(trial, i, bestTeam[i]) then
-				swapped = true
-				log("team slot fallback ok -> slot", i, tostring(bestTeam[i]))
-				task.wait(0.25)
-			end
-		end
-	end
-
-	if not swapped then
-		teamSetState.failUntil = os.clock() + 45
-		dbg("SetTeam rejected or no-op; backoff 45s | cur=", curSig, "best=", bestSig)
+	if pushTeamToServer(bestTeam, cur) then
+		log("team sync ->", table.concat(bestTeam, ", "))
+	else
+		local backoff = math.max(10, safeNum(scCfg.TeamRetryBackoff, 15))
+		teamSetState.failUntil = os.clock() + backoff
+		dbg("team remotes missing; backoff", backoff, "s")
 	end
 end
 
@@ -1052,7 +1035,7 @@ task.spawn(function()
 	end
 end)
 
-log("started (full merged final edition - summon rule fix)")
+log("started (full merged final edition - dump TeamSave fix)")
 
 while starHub.alive do
 	local data = getData()
@@ -1064,7 +1047,7 @@ while starHub.alive do
 		if isEnabled("Gear") and cooldownReady("gear", 120) then pcall(autoGearBest, data) end
 		if isEnabled("Crests") and cooldownReady("crests", 120) then pcall(autoCrestsSmart, data) end
 		if isEnabled("Guild") and cooldownReady("guild", 300) then pcall(autoGuild, data) end
-		if isEnabled("Best Team") and isIdle() and cooldownReady("team", TIMINGS.TeamEvery) then pcall(applyBestTeam, data) end
+		if isEnabled("Best Team") and cooldownReady("team", TIMINGS.TeamEvery) then pcall(applyBestTeam, data) end
 		if cooldownReady("modes", TIMINGS.ModeEvery) then pcall(tryAutoBoss, data) end
 		if cooldownReady("status", TIMINGS.StatusEvery) then
 			log(string.format("lv=%d mode=%s gems=%s power=%d", getPlayerLevel(data), modeState.cur, tostring(data.gems), teamPower(data)))
