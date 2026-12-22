@@ -1,4 +1,4 @@
--- STAR HUB | Anime Pixel Legend [APL] Auto-Farm (Full Merged Final Edition - Strict Star Patch)
+-- STAR HUB | Anime Pixel Legend [APL] Auto-Farm (Full Merged Final Edition - Summon Rule Fix)
 repeat
 	task.wait()
 until game:IsLoaded()
@@ -20,9 +20,11 @@ local DEFAULT_CONFIG = {
 		["Claim Rewards"] = true,
 	},
 	MinPlayerLevelToSummon = 10,
-	AllowLowLevelSummon = true,         -- เวลต่ำกว่า MinPlayerLevelToSummon ให้สุ่มแบนเนอร์มาตรฐานได้
-	MinGemsForLowLevelSummon = 0,       -- เกณฑ์เพชรขั้นต่ำสำหรับผู้เล่นเวลต่ำ (เช่น เวล 6)
-	MinGemsForHighLevelSummon = 30000,  -- เวล 10+ ต้องมีเพชรขั้นต่ำ 30,000 ถึงจะสุ่มได้
+	SummonAtLevelOne = true,            -- สุ่มได้เฉพาะเวล 1 หรือเวล >= 10
+	AllowLowLevelSummon = false,        -- ปิดเวล 2-9 ไม่ให้สุ่ม
+	MinGemsForLevelOneSummon = 0,       -- เกณฑ์เพชรเวล 1
+	MinGemsForLowLevelSummon = 0,
+	MinGemsForHighLevelSummon = 30000,  -- เวล 10+ ต้องมีเพชรไม่ต่ำกว่า 30,000
 	GemReserve = 0,
 	SalvageGear = "Common",
 	SellSparePets = true,
@@ -397,11 +399,73 @@ local function isInLossBackoff(mode)
 	return t and ((os.clock() - t) < TIMINGS.LossBackoff) or false
 end
 
--- 1) จัดทีมแบบ Strict Star-First + เทียบสมมติเวลเท่ากับตัวหลัก
+-- 1) จัดทีมแบบ Strict Star-First + รองรับการเรียก SetTeam หลายรูปแบบ + กันสแปมเมื่อไม่สำเร็จ
+local teamSetState = {
+	lastPayload = nil,
+	lastAttempt = 0,
+	failUntil = 0,
+}
+
+local function teamSignature(list)
+	if type(list) ~= "table" then
+		return ""
+	end
+	local parts = {}
+	for i, v in ipairs(list) do
+		parts[i] = tostring(v)
+	end
+	return table.concat(parts, "|")
+end
+
+local function trySetTeamRemote(teamList, slotIndex, uid)
+	local remote = getRemote("SetTeam")
+	if not remote then
+		return false
+	end
+
+	if remote:IsA("RemoteEvent") then
+		if pcall(remote.FireServer, remote, teamList) then
+			return true
+		end
+		if slotIndex and uid ~= nil then
+			return pcall(remote.FireServer, remote, slotIndex, uid)
+		end
+		return false
+	end
+
+	if remote:IsA("RemoteFunction") then
+		local ok, res = pcall(remote.InvokeServer, remote, teamList)
+		if ok then
+			if type(res) == "table" then
+				return (res.ok == true or res.success == true or res.msg == nil)
+			end
+			if res ~= false then
+				return true
+			end
+		end
+		if slotIndex and uid ~= nil then
+			local ok2, res2 = pcall(remote.InvokeServer, remote, slotIndex, uid)
+			if ok2 then
+				if type(res2) == "table" then
+					return (res2.ok == true or res2.success == true or res2.msg == nil)
+				end
+				return res2 ~= false
+			end
+		end
+		return false
+	end
+
+	return false
+end
+
 local function applyBestTeam(data)
 	local owned = pickTable(data, { "owned", "fighters", "heroes" })
 	if not hasRemote("SetTeam") or not owned then
 		skipOnce("SetTeam", "remote or owned missing")
+		return
+	end
+
+	if os.clock() < teamSetState.failUntil then
 		return
 	end
 
@@ -424,21 +488,23 @@ local function applyBestTeam(data)
 	end
 
 	local candidates = {}
-	for uid in pairs(owned) do
-		local info, lv, stars, dupes, isEvo = getHeroMeta(data, uid)
-		if info and stars >= minStars then
-			local raw = rawHeroPower(data, uid)
-			local effTier = (isEvo * 100) + stars
-			table.insert(candidates, {
-				uid = uid,
-				lv = lv,
-				stars = stars,
-				dupes = dupes,
-				evo = isEvo,
-				effTier = effTier,
-				raw = raw,
-				projAtRef = estimatePowerAtLevel(data, uid, refLv),
-			})
+	for uid, info in pairs(owned) do
+		if type(info) == "table" then
+			local _, lv, stars, dupes, isEvo = getHeroMeta(data, uid)
+			if stars >= minStars then
+				local raw = rawHeroPower(data, uid)
+				local effTier = (isEvo * 100) + stars
+				table.insert(candidates, {
+					uid = uid,
+					lv = lv,
+					stars = stars,
+					dupes = dupes,
+					evo = isEvo,
+					effTier = effTier,
+					raw = raw,
+					projAtRef = estimatePowerAtLevel(data, uid, refLv),
+				})
+			end
 		end
 	end
 	if #candidates == 0 then
@@ -474,39 +540,71 @@ local function applyBestTeam(data)
 	end)
 
 	local bestTeam = {}
-	for i = 1, math.min(teamSize, #candidates) do
-		bestTeam[i] = candidates[i].uid
-	end
-
-	local same = (#bestTeam == #cur)
-	if same then
-		for i, uid in ipairs(bestTeam) do
-			if cur[i] ~= uid then
-				same = false
+	local seen = {}
+	for _, cand in ipairs(candidates) do
+		if not seen[cand.uid] then
+			seen[cand.uid] = true
+			table.insert(bestTeam, cand.uid)
+			if #bestTeam >= teamSize then
 				break
 			end
 		end
 	end
-	if not same then
-		fireRemote("SetTeam", bestTeam)
-		log("team (strict star-first) ->", table.concat(bestTeam, ", "))
+
+	local curSig = teamSignature(cur)
+	local bestSig = teamSignature(bestTeam)
+	if curSig == bestSig then
+		return
+	end
+
+	if teamSetState.lastPayload == bestSig and (os.clock() - teamSetState.lastAttempt) < 25 then
+		return
+	end
+
+	teamSetState.lastPayload = bestSig
+	teamSetState.lastAttempt = os.clock()
+
+	if trySetTeamRemote(bestTeam, nil, nil) then
+		log("team set ok ->", table.concat(bestTeam, ", "))
+		return
+	end
+
+	local swapped = false
+	for i = 1, math.min(#bestTeam, math.max(#cur, 1)) do
+		if cur[i] ~= bestTeam[i] then
+			local trial = table.clone(cur)
+			trial[i] = bestTeam[i]
+			if trySetTeamRemote(trial, i, bestTeam[i]) then
+				swapped = true
+				log("team slot fallback ok -> slot", i, tostring(bestTeam[i]))
+				task.wait(0.25)
+			end
+		end
+	end
+
+	if not swapped then
+		teamSetState.failUntil = os.clock() + 45
+		dbg("SetTeam rejected or no-op; backoff 45s | cur=", curSig, "best=", bestSig)
 	end
 end
 
--- 2) สุ่มตัว: เวล 6 / < 10 สุ่มมาตรฐานได้ | >= 10 ล็อกแบนเนอร์ใหม่/จำกัดเวลา
-local function pickBanner(data)
+-- 2) สุ่มตัว: สุ่มได้เฉพาะเวล 1 หรือเวล >= 10 (เพชรขั้นต่ำ 30,000)
+local function pickBanner(data, lv)
 	local bCfg = config.Banner
-	local lv = getPlayerLevel(data)
 	local minLv = safeNum(config.MinPlayerLevelToSummon, 10)
 	local _, featured = callMod(Modules.Banner, "FeaturedNow")
 	local _, tierId = callMod(Modules.Banner, "TierId")
 
-	if lv < minLv then
+	if lv == 1 then
 		return bCfg.StandardKey or "standard", nil, "standard"
 	end
 
-	local latest = bCfg.LatestKey or featured or "limited"
-	return latest, tierId, "limited"
+	if lv >= minLv then
+		local latest = bCfg.LatestKey or featured or "limited"
+		return latest, tierId, "limited"
+	end
+
+	return nil, nil, nil
 end
 
 local function tryRoll(count, mode, bannerId, tierId)
@@ -534,35 +632,41 @@ local function autoSummon(data)
 	local bCfg = config.Banner
 	local lv = getPlayerLevel(data)
 	local minLv = safeNum(config.MinPlayerLevelToSummon, 10)
+	local summonLv1 = config.SummonAtLevelOne ~= false
 	local minGemsHighLv = math.max(30000, safeNum(config.MinGemsForHighLevelSummon, 30000))
-	local minGemsLowLv = math.max(0, safeNum(config.MinGemsForLowLevelSummon, 0))
+	local minGemsLv1 = math.max(0, safeNum(config.MinGemsForLevelOneSummon, 0))
 	local count = safeNum(bCfg.RollCount, 10)
 	local mode = bCfg.AllowSuperRoll and "super" or nil
 	local gems = safeNum(data.gems, 0)
 	local reserve = safeNum(config.GemReserve, 0)
 
-	if lv < minLv then
-		if config.AllowLowLevelSummon == false then
-			dbg("summon skip (low lv disabled):", lv)
-			return
-		end
-		if gems < minGemsLowLv then
-			dbg("summon skip (low lv gems):", gems, "need:", minGemsLowLv, "lv:", lv)
-			return
-		end
-	else
-		if gems < minGemsHighLv then
-			dbg("summon skip (lv>=10 min gems):", gems, "need:", minGemsHighLv, "lv:", lv)
-			return
-		end
+	local isLv1 = (lv == 1) and summonLv1
+	local isHighLv = lv >= minLv
+	if not isLv1 and not isHighLv then
+		dbg("summon skip (lv rule: only lv1 or lv>=" .. tostring(minLv) .. "):", lv)
+		return
 	end
 
-	local bannerId, tierId, kind = pickBanner(data)
+	if isHighLv and gems < minGemsHighLv then
+		dbg("summon skip (lv>=10 min gems):", gems, "need:", minGemsHighLv, "lv:", lv)
+		return
+	end
+
+	if isLv1 and gems < minGemsLv1 then
+		dbg("summon skip (lv1 min gems):", gems, "need:", minGemsLv1, "lv:", lv)
+		return
+	end
+
+	local bannerId, tierId, kind = pickBanner(data, lv)
+	if not bannerId then
+		return
+	end
+
 	local _, costVal = callMod(Modules.Defs, "SummonCost", data, count, mode, tierId)
 	local defaultCost = (mode == "super") and 1600 or (count == 10 and 10000 or 1000)
 	local cost = safeNum(costVal, defaultCost)
 
-	local effectiveReserve = (lv >= minLv) and math.max(reserve, minGemsHighLv) or math.max(reserve, minGemsLowLv)
+	local effectiveReserve = isHighLv and math.max(reserve, minGemsHighLv) or math.max(reserve, minGemsLv1)
 	if gems < cost or (gems - effectiveReserve) < 0 then
 		dbg("summon skip (gems):", gems, "cost:", cost, "reserve:", effectiveReserve, "lv:", lv, "banner:", tostring(bannerId))
 		return
@@ -574,15 +678,15 @@ local function autoSummon(data)
 		return
 	end
 
-	if lv < minLv and count > 1 then
+	if isLv1 and count > 1 then
 		local ok1 = tryRoll(1, nil, bCfg.StandardKey or "standard", nil)
 		if ok1 then
-			log("roll -> standard x1 (lv " .. tostring(lv) .. ")")
+			log("roll -> standard x1 (lv 1)")
 			return
 		end
 	end
 
-	if (lv < minLv or bCfg.AllowFallbackStandard == true) and gems >= cost then
+	if isLv1 and gems >= cost then
 		local okStd = tryRoll(count, nil, bCfg.StandardKey or "standard", nil)
 		if okStd then
 			log("roll -> standard x" .. tostring(count))
@@ -948,7 +1052,7 @@ task.spawn(function()
 	end
 end)
 
-log("started (full merged final edition - strict star patch)")
+log("started (full merged final edition - summon rule fix)")
 
 while starHub.alive do
 	local data = getData()
