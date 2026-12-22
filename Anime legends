@@ -1,4 +1,4 @@
--- STAR HUB | Anime Pixel Legend [APL] Auto-Farm (Full Merged Final Edition - Patched)
+-- STAR HUB | Anime Pixel Legend [APL] Auto-Farm (Full Merged Final Edition - Strict Star Patch)
 repeat
 	task.wait()
 until game:IsLoaded()
@@ -32,10 +32,12 @@ local DEFAULT_CONFIG = {
 		NormalizeLevel = true,
 		PreferHigherStarsOnEqualLevel = true,
 		CompareToMainAtEqualLevel = true,
-		StarUpgradeMargin = 1.0,          -- 1.0 = แค่สมมติเวลเท่ากันแล้วพลังสูงกว่าก็เปลี่ยน
+		StrictStarPriority = true,        -- ดาว/Evo สูงกว่าชนะตัวดาวต่ำกว่าเสมอ
+		MinStarsForTeam = 0,              -- ตั้งเป็น 4 หรือ 5 ได้ถ้าไม่อยากให้ตัว 3 ดาวลงทีม
+		StarUpgradeMargin = 1.0,          -- 1.0 = แค่สมมติเวลเท่ากันแล้วสูงกว่าก็เปลี่ยน
 		BaseLevel = 50,
-		LevelScaleExponent = 0.75,        -- ปรับสเกลเลเวลแบบนุ่มนวล กันตัวเวล 1 พุ่งเกินจริง
-		SameTierPowerTolerance = 0.18,    -- ถ้าพลังห่างกันไม่เกิน 18% ให้ตัวดาว/Evo สูงกว่าชนะ
+		LevelScaleExponent = 0.75,
+		SameTierPowerTolerance = 0.18,
 		StarWeight = 4500,
 		EvoWeight = 6500,
 		DupeWeight = 600,
@@ -292,11 +294,21 @@ end
 local function getHeroMeta(data, uid)
 	local owned = pickTable(data, { "owned", "fighters", "heroes" })
 	local info = owned and owned[uid]
-	local lv = safeNum(type(info) == "table" and (info.lv or info.level or info.l), 1)
-	local stars = safeNum(type(info) == "table" and (info.stars or info.star or info.r or info.rarity), 0)
-	local dupes = safeNum(type(data.dupes) == "table" and data.dupes[uid], 0)
-	local isEvo = (type(data.evo) == "table" and data.evo[uid]) and 1 or 0
-	return info, lv, stars, dupes, isEvo
+	if type(info) ~= "table" then
+		return nil, 1, 0, 0, 0
+	end
+	local lv = safeNum(info.lv or info.level or info.l or info.lvl, 1)
+	local stars = safeNum(
+		info.stars or info.star or info.r or info.rarity or info.rank or info.tier,
+		0
+	)
+	local dupes = safeNum(
+		(type(data.dupes) == "table" and data.dupes[uid]) or info.dupes or info.dupe or info.c,
+		0
+	)
+	local evoVal = (type(data.evo) == "table" and data.evo[uid]) or info.evo or info.awaken or info.evolved
+	local isEvo = (evoVal == true or safeNum(evoVal, 0) > 0) and 1 or 0
+	return info, math.max(1, lv), math.max(0, stars), math.max(0, dupes), isEvo
 end
 
 local function rawHeroPower(data, uid)
@@ -321,19 +333,8 @@ local function estimatePowerAtLevel(data, uid, targetLv)
 	lv = math.max(1, safeNum(lv, 1))
 	targetLv = math.max(1, safeNum(targetLv, lv))
 
-	if lv == targetLv or raw <= 0 then
-		return raw
-	end
-
-	local exp = math.clamp(safeNum(config.TeamScoring.LevelScaleExponent, 0.75), 0.25, 1.25)
-	local ratio = math.clamp((targetLv / lv) ^ exp, 0.25, 5.0)
-	local starBias = 1 + (stars * 0.03) + (isEvo * 0.12) + (dupes * 0.015)
-	return raw * ratio * starBias
-end
-
-local function heroQualityRank(data, uid)
-	local _, lv, stars, dupes, isEvo = getHeroMeta(data, uid)
-	return (isEvo * 100000) + (stars * 1000) + (dupes * 50) + lv
+	local base = raw > 0 and raw or ((isEvo * 50000) + (stars * 10000) + (dupes * 1000) + 100)
+	return base * (targetLv / lv)
 end
 
 local function teamPower(data)
@@ -396,7 +397,7 @@ local function isInLossBackoff(mode)
 	return t and ((os.clock() - t) < TIMINGS.LossBackoff) or false
 end
 
--- 1) จัดทีมแบบเทียบสมมติเวลเท่ากับตัวหลัก + ดันตัวดาวเยอะกว่าที่พลังสูงกว่า
+-- 1) จัดทีมแบบ Strict Star-First + เทียบสมมติเวลเท่ากับตัวหลัก
 local function applyBestTeam(data)
 	local owned = pickTable(data, { "owned", "fighters", "heroes" })
 	if not hasRemote("SetTeam") or not owned then
@@ -409,107 +410,72 @@ local function applyBestTeam(data)
 		or (#cur > 0 and #cur)
 		or 4
 
-	local maxTeamLv = 1
+	local scCfg = config.TeamScoring or {}
+	local strictStar = scCfg.StrictStarPriority ~= false
+	local margin = safeNum(scCfg.StarUpgradeMargin, 1.0)
+	local minStars = safeNum(scCfg.MinStarsForTeam, 0)
+
+	local refLv = 1
 	for _, uid in ipairs(cur) do
 		local _, lv = getHeroMeta(data, uid)
-		if lv > maxTeamLv then
-			maxTeamLv = lv
+		if lv > refLv then
+			refLv = lv
 		end
 	end
 
 	local candidates = {}
 	for uid in pairs(owned) do
-		local _, lv, stars, dupes, isEvo = getHeroMeta(data, uid)
-		local raw = rawHeroPower(data, uid)
-		table.insert(candidates, {
-			uid = uid,
-			lv = lv,
-			stars = stars,
-			dupes = dupes,
-			evo = isEvo,
-			raw = raw,
-			quality = heroQualityRank(data, uid),
-			projAtMax = estimatePowerAtLevel(data, uid, maxTeamLv),
-		})
+		local info, lv, stars, dupes, isEvo = getHeroMeta(data, uid)
+		if info and stars >= minStars then
+			local raw = rawHeroPower(data, uid)
+			local effTier = (isEvo * 100) + stars
+			table.insert(candidates, {
+				uid = uid,
+				lv = lv,
+				stars = stars,
+				dupes = dupes,
+				evo = isEvo,
+				effTier = effTier,
+				raw = raw,
+				projAtRef = estimatePowerAtLevel(data, uid, refLv),
+			})
+		end
 	end
 	if #candidates == 0 then
 		return
 	end
 
-	local margin = safeNum(config.TeamScoring.StarUpgradeMargin, 1.0)
-	local compareEqualLv = config.TeamScoring.CompareToMainAtEqualLevel ~= false
-	local tol = math.clamp(safeNum(config.TeamScoring.SameTierPowerTolerance, 0.18), 0, 0.8)
-
 	table.sort(candidates, function(a, b)
-		if compareEqualLv and a.stars ~= b.stars then
-			local aAtB = estimatePowerAtLevel(data, a.uid, b.lv)
-			local bAtA = estimatePowerAtLevel(data, b.uid, a.lv)
-			if a.stars > b.stars and aAtB >= (b.raw * margin) then
-				return true
+		if strictStar then
+			if a.effTier ~= b.effTier then
+				return a.effTier > b.effTier
 			end
-			if b.stars > a.stars and bAtA >= (a.raw * margin) then
-				return false
+			if a.dupes ~= b.dupes then
+				return a.dupes > b.dupes
 			end
-		end
-		if config.TeamScoring.PreferHigherStarsOnEqualLevel then
-			local maxProj = math.max(a.projAtMax, b.projAtMax, 1)
-			if (math.abs(a.projAtMax - b.projAtMax) / maxProj) <= tol and a.quality ~= b.quality then
-				return a.quality > b.quality
+			if a.lv ~= b.lv then
+				return a.lv > b.lv
 			end
+			return a.raw > b.raw
 		end
-		if a.projAtMax ~= b.projAtMax then
-			return a.projAtMax > b.projAtMax
+
+		local aAtB = estimatePowerAtLevel(data, a.uid, b.lv)
+		local bAtA = estimatePowerAtLevel(data, b.uid, a.lv)
+		if a.effTier > b.effTier and aAtB >= (b.raw * margin) then
+			return true
 		end
-		if a.quality ~= b.quality then
-			return a.quality > b.quality
+		if b.effTier > a.effTier and bAtA >= (a.raw * margin) then
+			return false
+		end
+		if a.projAtRef ~= b.projAtRef then
+			return a.projAtRef > b.projAtRef
 		end
 		return a.raw > b.raw
 	end)
 
 	local bestTeam = {}
-	local used = {}
 	for i = 1, math.min(teamSize, #candidates) do
 		bestTeam[i] = candidates[i].uid
-		used[candidates[i].uid] = true
-	end
-
-	if compareEqualLv then
-		for slot = 1, math.min(teamSize, #cur) do
-			local mainUid = cur[slot]
-			if owned[mainUid] then
-				local _, mainLv, mainStars = getHeroMeta(data, mainUid)
-				local mainRaw = rawHeroPower(data, mainUid)
-				local bestSwapUid = nil
-				local bestSwapScore = -1
-
-				for _, cand in ipairs(candidates) do
-					if not used[cand.uid] and cand.stars > mainStars then
-						local projPower = estimatePowerAtLevel(data, cand.uid, mainLv)
-						if projPower > (mainRaw * margin) and projPower > bestSwapScore then
-							bestSwapScore = projPower
-							bestSwapUid = cand.uid
-						end
-					end
-				end
-
-				if bestSwapUid then
-					local oldUid = bestTeam[slot]
-					if oldUid then
-						used[oldUid] = nil
-					end
-					bestTeam[slot] = bestSwapUid
-					used[bestSwapUid] = true
-					log(string.format(
-						"swap slot %d -> %s (stars %d > %d, proj@lv%d)",
-						slot,
-						tostring(bestSwapUid),
-						select(3, getHeroMeta(data, bestSwapUid)),
-						mainStars,
-						mainLv
-					))
-				end
-			end
-		end
 	end
 
 	local same = (#bestTeam == #cur)
@@ -523,7 +489,7 @@ local function applyBestTeam(data)
 	end
 	if not same then
 		fireRemote("SetTeam", bestTeam)
-		log("team (equal-lv star swap) ->", table.concat(bestTeam, ", "))
+		log("team (strict star-first) ->", table.concat(bestTeam, ", "))
 	end
 end
 
@@ -982,7 +948,7 @@ task.spawn(function()
 	end
 end)
 
-log("started (full merged final edition - patched)")
+log("started (full merged final edition - strict star patch)")
 
 while starHub.alive do
 	local data = getData()
