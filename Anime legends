@@ -1,4 +1,4 @@
--- STAR HUB | Anime Pixel Legend [APL] Auto-Farm (Full Merged Final Edition - Team Probe & Force)
+-- STAR HUB | Anime Pixel Legend [APL] Auto-Farm (Full Merged Final Edition - Team Direct Slot)
 repeat
 	task.wait()
 until game:IsLoaded()
@@ -43,8 +43,9 @@ local DEFAULT_CONFIG = {
 		StarWeight = 4500,
 		EvoWeight = 6500,
 		DupeWeight = 600,
-		TeamRetryBackoff = 15,
-		ProbePresets = true,              -- ลองส่ง preset 1-4 เผื่อเกมผูกทีมกับเลขช่อง
+		TeamRetryBackoff = 12,
+		ProbePresets = true,
+		ActivePreset = 1,
 	},
 
 	Banner = {
@@ -68,7 +69,7 @@ local DEFAULT_CONFIG = {
 
 local TIMINGS = {
 	LoopDelay = 3,
-	TeamEvery = 25,
+	TeamEvery = 20,
 	ModeEvery = 12,
 	PowerMargin = 1,
 	LossBackoff = 600,
@@ -254,13 +255,6 @@ local function invokeRemoteMulti(name, argSets)
 	return nil
 end
 
-local function fireRemote(name, ...)
-	local remote = getRemote(name)
-	if remote and remote:IsA("RemoteEvent") then
-		pcall(remote.FireServer, remote, ...)
-	end
-end
-
 local function getData()
 	local ok, data = callMod(Modules.UI, "Data")
 	return (ok and type(data) == "table") and data or nil
@@ -406,7 +400,7 @@ local function isInLossBackoff(mode)
 	return t and ((os.clock() - t) < TIMINGS.LossBackoff) or false
 end
 
--- 1) จัดทีมแบบ Strict Star-First + Probe / Force ตาม Remote dump
+-- 1) จัดทีมแบบ Strict Star-First + Direct Slot Sync (รองรับช่องว่างและ TeamCapture)
 local teamSetState = {
 	lastPayload = nil,
 	lastAttempt = 0,
@@ -428,9 +422,7 @@ local function getTeamArray(data)
 		end
 	end
 	for i = 1, maxIdx do
-		if t[i] ~= nil then
-			table.insert(out, t[i])
-		end
+		out[i] = t[i]
 	end
 	return out
 end
@@ -440,51 +432,62 @@ local function teamSignature(list)
 		return ""
 	end
 	local parts = {}
-	for i, v in ipairs(list) do
-		parts[i] = tostring(v)
+	for i = 1, #list do
+		parts[i] = tostring(list[i] or "-")
 	end
 	return table.concat(parts, "|")
 end
 
 local function pushTeamToServer(bestTeam, cur, forceAllSlots)
+	local cap = env.StarHub_TeamCapture
+	if type(cap) == "table" and type(cap.remoteName) == "string" and type(cap.args) == "table" then
+		local r = getRemote(cap.remoteName)
+		if r and r:IsA("RemoteEvent") then
+			pcall(r.FireServer, r, table.unpack(cap.args))
+			return true
+		end
+	end
+
 	local setTeam = getRemote("SetTeam")
 	local teamSlot = getRemote("TeamSlot")
 	local teamSave = getRemote("TeamSave")
 	local teamView = getRemote("TeamView")
 	local didSend = false
-	local presets = (config.TeamScoring and config.TeamScoring.ProbePresets) and { 1, 2, 3, 4 } or { 1 }
+	local scCfg = config.TeamScoring or {}
+	local presets = scCfg.ProbePresets and { safeNum(scCfg.ActivePreset, 1), 1, 2, 3, 4 } or { safeNum(scCfg.ActivePreset, 1) }
+	local seenPreset = {}
 
 	for _, presetId in ipairs(presets) do
-		if teamView and teamView:IsA("RemoteEvent") then
-			pcall(teamView.FireServer, teamView, presetId)
-		end
+		if not seenPreset[presetId] then
+			seenPreset[presetId] = true
+			if teamView and teamView:IsA("RemoteEvent") then
+				pcall(teamView.FireServer, teamView, presetId)
+			end
 
-		if setTeam and setTeam:IsA("RemoteEvent") then
-			pcall(setTeam.FireServer, setTeam, bestTeam)
-			pcall(setTeam.FireServer, setTeam, presetId, bestTeam)
-			pcall(setTeam.FireServer, setTeam, { preset = presetId, team = bestTeam })
-			didSend = true
-		end
+			if setTeam and setTeam:IsA("RemoteEvent") then
+				pcall(setTeam.FireServer, setTeam, bestTeam)
+				pcall(setTeam.FireServer, setTeam, presetId, bestTeam)
+				didSend = true
+			end
 
-		if teamSlot and teamSlot:IsA("RemoteEvent") then
-			for slot, uid in ipairs(bestTeam) do
-				if forceAllSlots or cur[slot] ~= uid then
-					pcall(teamSlot.FireServer, teamSlot, slot, uid)
-					pcall(teamSlot.FireServer, teamSlot, uid, slot)
-					pcall(teamSlot.FireServer, teamSlot, presetId, slot, uid)
-					pcall(teamSlot.FireServer, teamSlot, slot, uid, presetId)
-					task.wait(0.08)
-					didSend = true
+			if teamSlot and teamSlot:IsA("RemoteEvent") then
+				for slot, uid in ipairs(bestTeam) do
+					if uid ~= nil and (forceAllSlots or cur[slot] ~= uid) then
+						pcall(teamSlot.FireServer, teamSlot, slot, uid)
+						pcall(teamSlot.FireServer, teamSlot, uid, slot)
+						pcall(teamSlot.FireServer, teamSlot, presetId, slot, uid)
+						task.wait(0.06)
+						didSend = true
+					end
 				end
 			end
-		end
 
-		if teamSave and teamSave:IsA("RemoteEvent") and didSend then
-			task.wait(0.1)
-			pcall(teamSave.FireServer, teamSave, presetId, bestTeam)
-			pcall(teamSave.FireServer, teamSave, bestTeam)
-			pcall(teamSave.FireServer, teamSave, presetId)
-			pcall(teamSave.FireServer, teamSave)
+			if teamSave and teamSave:IsA("RemoteEvent") and didSend then
+				task.wait(0.1)
+				pcall(teamSave.FireServer, teamSave, presetId, bestTeam)
+				pcall(teamSave.FireServer, teamSave, presetId)
+				pcall(teamSave.FireServer, teamSave)
+			end
 		end
 	end
 
@@ -514,9 +517,11 @@ local function applyBestTeam(data, forceNow)
 
 	local refLv = 1
 	for _, uid in ipairs(cur) do
-		local _, lv = getHeroMeta(data, uid)
-		if lv > refLv then
-			refLv = lv
+		if uid ~= nil then
+			local _, lv = getHeroMeta(data, uid)
+			if lv > refLv then
+				refLv = lv
+			end
 		end
 	end
 
@@ -588,35 +593,43 @@ local function applyBestTeam(data, forceNow)
 
 	local curSig = teamSignature(cur)
 	local bestSig = teamSignature(bestTeam)
+	local hasEmptyOrDowngrade = (#cur < #bestTeam)
+	if not hasEmptyOrDowngrade then
+		for i = 1, #bestTeam do
+			if cur[i] == nil or cur[i] ~= bestTeam[i] then
+				hasEmptyOrDowngrade = true
+				break
+			end
+		end
+	end
 
-	if config.DebugTeam and teamSetState.diagCount < 3 then
+	if config.DebugTeam and teamSetState.diagCount < 4 then
 		teamSetState.diagCount += 1
-		local firstUid = bestTeam[1]
 		dbg(string.format(
 			"team-diag owned=%d cur=[%s] best=[%s] uidType=%s power=%d",
 			ownedCount,
 			curSig,
 			bestSig,
-			type(firstUid),
+			type(bestTeam[1]),
 			teamPower(data)
 		))
 	end
 
-	if not forceNow and curSig == bestSig then
+	if not forceNow and not hasEmptyOrDowngrade then
 		return
 	end
 
-	if not forceNow and teamSetState.lastPayload == bestSig and (os.clock() - teamSetState.lastAttempt) < 12 then
+	if not forceNow and teamSetState.lastPayload == bestSig and (os.clock() - teamSetState.lastAttempt) < 10 then
 		return
 	end
 
 	teamSetState.lastPayload = bestSig
 	teamSetState.lastAttempt = os.clock()
 
-	if pushTeamToServer(bestTeam, cur, forceNow == true) then
+	if pushTeamToServer(bestTeam, cur, forceNow == true or hasEmptyOrDowngrade) then
 		log("team sync ->", table.concat(bestTeam, ", "))
 	else
-		local backoff = math.max(10, safeNum(scCfg.TeamRetryBackoff, 15))
+		local backoff = math.max(8, safeNum(scCfg.TeamRetryBackoff, 12))
 		teamSetState.failUntil = os.clock() + backoff
 		dbg("team remotes missing; backoff", backoff, "s")
 	end
@@ -1095,7 +1108,7 @@ task.spawn(function()
 	end
 end)
 
-log("started (full merged final edition - team probe & force)")
+log("started (full merged final edition - team direct slot)")
 
 while starHub.alive do
 	local data = getData()
