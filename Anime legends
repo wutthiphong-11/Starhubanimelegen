@@ -31,10 +31,12 @@ local DEFAULT_CONFIG = {
 	TeamScoring = {
 		NormalizeLevel = true,
 		PreferHigherStarsOnEqualLevel = true,
+		CompareToMainAtEqualLevel = true,
+		StarUpgradeMargin = 1.0,          -- 1.0 = แค่สมมติเวลเท่ากันแล้วพลังสูงกว่าก็เปลี่ยน
 		BaseLevel = 50,
-		LevelScaleExponent = 0.65,        -- ลดความแรงของการปั่นตัวเวลต่ำเกินจริง
+		LevelScaleExponent = 0.75,        -- ปรับสเกลเลเวลแบบนุ่มนวล กันตัวเวล 1 พุ่งเกินจริง
 		SameTierPowerTolerance = 0.18,    -- ถ้าพลังห่างกันไม่เกิน 18% ให้ตัวดาว/Evo สูงกว่าชนะ
-		StarWeight = 4500,                -- เพิ่มน้ำหนักดาวให้ชัดขึ้น
+		StarWeight = 4500,
 		EvoWeight = 6500,
 		DupeWeight = 600,
 	},
@@ -313,21 +315,20 @@ local function rawHeroPower(data, uid)
 	return 0
 end
 
-local function normalizedHeroScore(data, uid)
-	local basePow = rawHeroPower(data, uid)
-	local sc = config.TeamScoring
+local function estimatePowerAtLevel(data, uid, targetLv)
+	local raw = rawHeroPower(data, uid)
 	local _, lv, stars, dupes, isEvo = getHeroMeta(data, uid)
+	lv = math.max(1, safeNum(lv, 1))
+	targetLv = math.max(1, safeNum(targetLv, lv))
 
-	local starBonus = (stars * sc.StarWeight) + (isEvo * sc.EvoWeight) + (dupes * sc.DupeWeight)
-	if not sc.NormalizeLevel then
-		return basePow + starBonus
+	if lv == targetLv or raw <= 0 then
+		return raw
 	end
 
-	local exp = math.clamp(safeNum(sc.LevelScaleExponent, 0.65), 0.1, 1.5)
-	local ratio = math.clamp((safeNum(sc.BaseLevel, 50) / math.max(1, lv)) ^ exp, 0.4, 3.0)
-	local scaledPower = basePow * ratio
-
-	return scaledPower + starBonus
+	local exp = math.clamp(safeNum(config.TeamScoring.LevelScaleExponent, 0.75), 0.25, 1.25)
+	local ratio = math.clamp((targetLv / lv) ^ exp, 0.25, 5.0)
+	local starBias = 1 + (stars * 0.03) + (isEvo * 0.12) + (dupes * 0.015)
+	return raw * ratio * starBias
 end
 
 local function heroQualityRank(data, uid)
@@ -395,7 +396,7 @@ local function isInLossBackoff(mode)
 	return t and ((os.clock() - t) < TIMINGS.LossBackoff) or false
 end
 
--- 1) จัดทีมแบบ Normalized + Star-Aware Score
+-- 1) จัดทีมแบบเทียบสมมติเวลเท่ากับตัวหลัก + ดันตัวดาวเยอะกว่าที่พลังสูงกว่า
 local function applyBestTeam(data)
 	local owned = pickTable(data, { "owned", "fighters", "heroes" })
 	if not hasRemote("SetTeam") or not owned then
@@ -403,35 +404,61 @@ local function applyBestTeam(data)
 		return
 	end
 
-	local tol = math.clamp(safeNum(config.TeamScoring.SameTierPowerTolerance, 0.18), 0, 0.8)
+	local cur = pickTable(data, { "team", "squad" }) or {}
+	local teamSize = safeNum(Modules.Defs and Modules.Defs.TeamSize, nil)
+		or (#cur > 0 and #cur)
+		or 4
+
+	local maxTeamLv = 1
+	for _, uid in ipairs(cur) do
+		local _, lv = getHeroMeta(data, uid)
+		if lv > maxTeamLv then
+			maxTeamLv = lv
+		end
+	end
+
 	local candidates = {}
 	for uid in pairs(owned) do
 		local _, lv, stars, dupes, isEvo = getHeroMeta(data, uid)
+		local raw = rawHeroPower(data, uid)
 		table.insert(candidates, {
 			uid = uid,
-			norm = normalizedHeroScore(data, uid),
-			raw = rawHeroPower(data, uid),
-			quality = heroQualityRank(data, uid),
-			stars = stars,
 			lv = lv,
-			evo = isEvo,
+			stars = stars,
 			dupes = dupes,
+			evo = isEvo,
+			raw = raw,
+			quality = heroQualityRank(data, uid),
+			projAtMax = estimatePowerAtLevel(data, uid, maxTeamLv),
 		})
 	end
 	if #candidates == 0 then
 		return
 	end
 
+	local margin = safeNum(config.TeamScoring.StarUpgradeMargin, 1.0)
+	local compareEqualLv = config.TeamScoring.CompareToMainAtEqualLevel ~= false
+	local tol = math.clamp(safeNum(config.TeamScoring.SameTierPowerTolerance, 0.18), 0, 0.8)
+
 	table.sort(candidates, function(a, b)
+		if compareEqualLv and a.stars ~= b.stars then
+			local aAtB = estimatePowerAtLevel(data, a.uid, b.lv)
+			local bAtA = estimatePowerAtLevel(data, b.uid, a.lv)
+			if a.stars > b.stars and aAtB >= (b.raw * margin) then
+				return true
+			end
+			if b.stars > a.stars and bAtA >= (a.raw * margin) then
+				return false
+			end
+		end
 		if config.TeamScoring.PreferHigherStarsOnEqualLevel then
-			local maxNorm = math.max(a.norm, b.norm, 1)
-			local diffRatio = math.abs(a.norm - b.norm) / maxNorm
-			if diffRatio <= tol and a.quality ~= b.quality then
+			local maxProj = math.max(a.projAtMax, b.projAtMax, 1)
+			if (math.abs(a.projAtMax - b.projAtMax) / maxProj) <= tol and a.quality ~= b.quality then
 				return a.quality > b.quality
 			end
 		end
-		if a.norm ~= b.norm then
-			return a.norm > b.norm
+		if a.projAtMax ~= b.projAtMax then
+			return a.projAtMax > b.projAtMax
 		end
 		if a.quality ~= b.quality then
 			return a.quality > b.quality
@@ -439,13 +466,50 @@ local function applyBestTeam(data)
 		return a.raw > b.raw
 	end)
 
-	local cur = pickTable(data, { "team", "squad" }) or {}
-	local teamSize = safeNum(Modules.Defs and Modules.Defs.TeamSize, nil)
-		or (#cur > 0 and #cur)
-		or 4
 	local bestTeam = {}
+	local used = {}
 	for i = 1, math.min(teamSize, #candidates) do
 		bestTeam[i] = candidates[i].uid
+		used[candidates[i].uid] = true
+	end
+
+	if compareEqualLv then
+		for slot = 1, math.min(teamSize, #cur) do
+			local mainUid = cur[slot]
+			if owned[mainUid] then
+				local _, mainLv, mainStars = getHeroMeta(data, mainUid)
+				local mainRaw = rawHeroPower(data, mainUid)
+				local bestSwapUid = nil
+				local bestSwapScore = -1
+
+				for _, cand in ipairs(candidates) do
+					if not used[cand.uid] and cand.stars > mainStars then
+						local projPower = estimatePowerAtLevel(data, cand.uid, mainLv)
+						if projPower > (mainRaw * margin) and projPower > bestSwapScore then
+							bestSwapScore = projPower
+							bestSwapUid = cand.uid
+						end
+					end
+				end
+
+				if bestSwapUid then
+					local oldUid = bestTeam[slot]
+					if oldUid then
+						used[oldUid] = nil
+					end
+					bestTeam[slot] = bestSwapUid
+					used[bestSwapUid] = true
+					log(string.format(
+						"swap slot %d -> %s (stars %d > %d, proj@lv%d)",
+						slot,
+						tostring(bestSwapUid),
+						select(3, getHeroMeta(data, bestSwapUid)),
+						mainStars,
+						mainLv
+					))
+				end
+			end
+		end
 	end
 
 	local same = (#bestTeam == #cur)
@@ -459,7 +523,7 @@ local function applyBestTeam(data)
 	end
 	if not same then
 		fireRemote("SetTeam", bestTeam)
-		log("team (star-aware) ->", table.concat(bestTeam, ", "))
+		log("team (equal-lv star swap) ->", table.concat(bestTeam, ", "))
 	end
 end
 
@@ -544,7 +608,6 @@ local function autoSummon(data)
 		return
 	end
 
-	-- กรณีเวลต่ำ (เช่น เวล 6) ลองสุ่ม 1 โรลเผื่อเพชรไม่พอ 10 โรล
 	if lv < minLv and count > 1 then
 		local ok1 = tryRoll(1, nil, bCfg.StandardKey or "standard", nil)
 		if ok1 then
